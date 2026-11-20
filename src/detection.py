@@ -55,6 +55,7 @@ def compute_detection_loss(
     focal_alpha=0.25,
     focal_gamma=2.0,
     focal_beta=4.0,
+    ignore_boxes_list=None,
 ):
     """Loss CenterNet-style (Gaussian focal objectness + multi-cell (l,t,r,b) CIoU + log-L1)."""
     del focal_alpha  # Non usato nella CenterNet modified focal loss (tenuto per compatibilita').
@@ -68,6 +69,7 @@ def compute_detection_loss(
     device = pred.device
 
     obj_target = torch.zeros((b_det, grid_h, grid_w), device=device, dtype=torch.float32)
+    ignore_mask = torch.zeros((b_det, grid_h, grid_w), device=device, dtype=torch.bool)
     pos_b, pos_r, pos_c, pos_w = [], [], [], []
     target_ltrb_list, target_xyxy_list = [], []
 
@@ -134,14 +136,32 @@ def compute_detection_loss(
             target_ltrb_list.append(ltrb)
             target_xyxy_list.append(xyxy)
 
-    # CenterNet Modified Focal Loss su heatmap Gaussiana
+    if ignore_boxes_list is not None:
+        for b_local, orig_idx in enumerate(det_indices.tolist()):
+            ign_xyxy = ignore_boxes_list[orig_idx]
+            if ign_xyxy.numel() == 0:
+                continue
+            widths = ign_xyxy[:, 2] - ign_xyxy[:, 0]
+            heights = ign_xyxy[:, 3] - ign_xyxy[:, 1]
+            valid = (widths > 1e-4) & (heights > 1e-4)
+            if not valid.any():
+                continue
+            for ix1, iy1, ix2, iy2 in ign_xyxy[valid].tolist():
+                gx0 = max(0, min(grid_w - 1, int(math.floor(ix1 * grid_w))))
+                gy0 = max(0, min(grid_h - 1, int(math.floor(iy1 * grid_h))))
+                gx1 = max(gx0 + 1, min(grid_w, int(math.ceil(ix2 * grid_w))))
+                gy1 = max(gy0 + 1, min(grid_h, int(math.ceil(iy2 * grid_h))))
+                ignore_mask[b_local, gy0:gy1, gx0:gx1] = True
+
+    # CenterNet Modified Focal Loss su heatmap Gaussiana (i positivi vincono su eventuali zone ignore)
+    ignore_mask = ignore_mask & obj_target.eq(0.0)
     logits = pred[:, 0]
     probs = torch.sigmoid(logits)
     log_p = F.logsigmoid(logits)
     log_1mp = F.logsigmoid(-logits)
 
     pos_mask = obj_target.eq(1.0)
-    neg_mask = ~pos_mask
+    neg_mask = (~pos_mask) & (~ignore_mask)
     pos_loss = -((1.0 - probs).pow(focal_gamma) * log_p * pos_mask).sum()
     neg_weights = (1.0 - obj_target).pow(focal_beta)
     neg_loss = -(neg_weights * probs.pow(focal_gamma) * log_1mp * neg_mask).sum()

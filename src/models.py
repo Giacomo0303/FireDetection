@@ -183,16 +183,16 @@ class MultiTaskModel(nn.Module):
         ]["num_chs"]
 
         self.rgb_module = FeaturePyramidNetwork(
-            high_res_channels=det_high_res_channels, hidden_dim=128, out_dim=32
+            high_res_channels=det_high_res_channels, hidden_dim=128, out_dim=64
         )
 
         self.thermal_module = FeaturePyramidNetwork(
-            high_res_channels=det_high_res_channels, hidden_dim=128, out_dim=32
+            high_res_channels=det_high_res_channels, hidden_dim=128, out_dim=64
         )
 
         self.fusion_module = nn.Sequential(
             nn.Conv2d(
-                in_channels=64,
+                in_channels=128,
                 out_channels=64,
                 kernel_size=3,
                 stride=1,
@@ -229,34 +229,10 @@ class MultiTaskModel(nn.Module):
             self.obj_head[-1].bias.fill_(-3.5)
             self.reg_head[-1].bias.fill_(math.log(1.5))
 
-    def forward(self, x):
-        x_rgb = x[:, :3, :, :]
-        x_thermal = x[:, 3:4, :, :]
+    def _apply_det_head(self, feat_map):
+        return torch.cat([self.obj_head(feat_map), self.reg_head(feat_map)], dim=1)
 
-        rgb_out, rgb_det = self.single_cls_model.rgb_backbone.forward_intermediates(
-            x_rgb, indices=self.det_layers
-        )
-        th_out, th_det = self.single_cls_model.thermal_backbone.forward_intermediates(
-            x_thermal, indices=self.det_layers
-        )
-
-        rgb_det = self.rgb_module(rgb_det)
-        th_det = self.thermal_module(th_det)
-
-        det_fused_map = torch.cat([rgb_det, th_det], dim=1)
-
-        det_fused_map = self.fusion_module(det_fused_map)
-
-        det_obj = self.obj_head(det_fused_map)
-        det_reg = self.reg_head(det_fused_map)
-        det_out = torch.cat([det_obj, det_reg], dim=1)
-
-        rgb_out = self.single_cls_model.rgb_backbone.global_pool(rgb_out)
-        th_out = self.single_cls_model.thermal_backbone.global_pool(th_out)
-
-        rgb_features = self.single_cls_model.rgb_norm(rgb_out)  # [b, feat_dim]
-        thermal_features = self.single_cls_model.thermal_norm(th_out)
-
+    def _classify_fused(self, rgb_features, thermal_features):
         if self.fusion_mode == "sum_norm":
             fused_raw = (rgb_features + thermal_features) / 2.0
         elif self.fusion_mode == "max_norm":
@@ -270,20 +246,82 @@ class MultiTaskModel(nn.Module):
             raise ValueError(f"Modalità di fusione non supportata: {self.fusion_mode}")
 
         fused_features = self.single_cls_model.fuse_norm(fused_raw)
-
-        rgb_logits = self.single_cls_model.classifier(
-            self.single_cls_model.dropout(rgb_features)
-        ).squeeze(1)
         thermal_logits = self.single_cls_model.classifier(
             self.single_cls_model.dropout(thermal_features)
         ).squeeze(1)
         fused_logits = self.single_cls_model.classifier(
             self.single_cls_model.dropout(fused_features)
         ).squeeze(1)
+        return thermal_logits, fused_logits
+
+    def forward(self, x, has_th=None):
+        x_rgb = x[:, :3, :, :]
+        x_thermal = x[:, 3:4, :, :]
+
+        rgb_out, rgb_det = self.single_cls_model.rgb_backbone.forward_intermediates(
+            x_rgb, indices=self.det_layers
+        )
+        rgb_det = self.rgb_module(rgb_det)
+        det_rgb = self._apply_det_head(rgb_det)
+
+        rgb_out = self.single_cls_model.rgb_backbone.global_pool(rgb_out)
+        rgb_features = self.single_cls_model.rgb_norm(rgb_out)  # [b, feat_dim]
+        rgb_logits = self.single_cls_model.classifier(
+            self.single_cls_model.dropout(rgb_features)
+        ).squeeze(1)
+
+        all_th = has_th is None or bool(has_th.all().item())
+        if all_th:
+            th_out, th_det = (
+                self.single_cls_model.thermal_backbone.forward_intermediates(
+                    x_thermal, indices=self.det_layers
+                )
+            )
+            th_det = self.thermal_module(th_det)
+            det_thermal = self._apply_det_head(th_det)
+            det_fused_map = self.fusion_module(torch.cat([rgb_det, th_det], dim=1))
+            det_out = self._apply_det_head(det_fused_map)
+
+            th_out = self.single_cls_model.thermal_backbone.global_pool(th_out)
+            thermal_features = self.single_cls_model.thermal_norm(th_out)
+            thermal_logits, fused_logits = self._classify_fused(
+                rgb_features, thermal_features
+            )
+        else:
+            det_out = torch.zeros_like(det_rgb)
+            det_thermal = torch.zeros_like(det_rgb)
+            thermal_logits = torch.zeros_like(rgb_logits)
+            fused_logits = torch.zeros_like(rgb_logits)
+
+            th_idx = has_th.nonzero(as_tuple=True)[0]
+            if th_idx.numel() > 0:
+                th_out, th_det = (
+                    self.single_cls_model.thermal_backbone.forward_intermediates(
+                        x_thermal[th_idx], indices=self.det_layers
+                    )
+                )
+                th_det = self.thermal_module(th_det)
+                det_th_sub = self._apply_det_head(th_det)
+                det_fus_sub = self._apply_det_head(
+                    self.fusion_module(torch.cat([rgb_det[th_idx], th_det], dim=1))
+                )
+
+                th_out = self.single_cls_model.thermal_backbone.global_pool(th_out)
+                th_feat_sub = self.single_cls_model.thermal_norm(th_out)
+                th_log_sub, fus_log_sub = self._classify_fused(
+                    rgb_features[th_idx], th_feat_sub
+                )
+
+                det_thermal[th_idx] = det_th_sub.to(det_thermal.dtype)
+                det_out[th_idx] = det_fus_sub.to(det_out.dtype)
+                thermal_logits[th_idx] = th_log_sub.to(thermal_logits.dtype)
+                fused_logits[th_idx] = fus_log_sub.to(fused_logits.dtype)
 
         return {
             "fused": fused_logits,
             "rgb": rgb_logits,
             "thermal": thermal_logits,
             "det": det_out,
+            "det_rgb": det_rgb,
+            "det_thermal": det_thermal,
         }

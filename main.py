@@ -84,6 +84,70 @@ def _log_det_metrics(det_dict, title="DET - RGBT-3M"):
         )
 
 
+def _evaluate_multitask_checkpoint(
+    model,
+    device,
+    val_cls_loss_fn,
+    test_cls_loader,
+    test_box_loader,
+    test_box_set,
+    vis_rgbt_path,
+    test_box_fireman_loader=None,
+    test_box_fireman_set=None,
+    vis_fireman_path=None,
+):
+    cls_res = eval_multitask(
+        model, test_cls_loader, val_cls_loss_fn, device, desc="[Test Cls FLAME3]"
+    )
+    _log_cls_metrics(cls_res["cls"], title="CLS - FLAME3")
+
+    for det_key, det_title in [
+        ("det", "DET - RGBT-3M (FUSED)"),
+        ("det_rgb", "DET - RGBT-3M (RGB-only)"),
+        ("det_thermal", "DET - RGBT-3M (TH-only)"),
+    ]:
+        box_res = eval_multitask(
+            model,
+            test_box_loader,
+            val_cls_loss_fn,
+            device,
+            desc=f"[Test {det_title}]",
+            det_key=det_key,
+        )
+        _log_det_metrics(box_res["det"], title=det_title)
+
+    save_detection_samples(
+        model,
+        test_box_set,
+        vis_rgbt_path,
+        device,
+        num_samples=8,
+        score_thresh=0.30,
+        det_key="det",
+    )
+
+    if test_box_fireman_loader is not None and test_box_fireman_set is not None:
+        fm_res = eval_multitask(
+            model,
+            test_box_fireman_loader,
+            val_cls_loss_fn,
+            device,
+            desc="[Test Det FireMan RGB]",
+            det_key="det_rgb",
+        )
+        _log_det_metrics(fm_res["det"], title="DET - FireMan RGB Test")
+        if vis_fireman_path:
+            save_detection_samples(
+                model,
+                test_box_fireman_set,
+                vis_fireman_path,
+                device,
+                num_samples=8,
+                score_thresh=0.30,
+                det_key="det_rgb",
+            )
+
+
 def run_multitask(device):
     train_set = FireMultiTaskDataset(
         path=cfg.DATA_PATH, resolution=cfg.RESOLUTION, split="train"
@@ -97,11 +161,20 @@ def run_multitask(device):
     test_box_set = FireMultiTaskDataset(
         path=cfg.DATA_PATH, resolution=cfg.RESOLUTION, split="test_box"
     )
+    fireman_test_csv = os.path.join(cfg.DATA_PATH, "test_box_fireman.csv")
+    test_box_fireman_set = (
+        FireMultiTaskDataset(
+            path=cfg.DATA_PATH, resolution=cfg.RESOLUTION, split="test_box_fireman"
+        )
+        if os.path.exists(fireman_test_csv)
+        else None
+    )
 
     train_loader = DataLoader(
         train_set,
         batch_size=cfg.BATCH_SIZE,
         shuffle=True,
+        drop_last=True,
         pin_memory=True,
         num_workers=cfg.NUM_WORKERS,
         collate_fn=multitask_collate_fn,
@@ -127,9 +200,23 @@ def run_multitask(device):
         num_workers=cfg.NUM_WORKERS // 2,
         collate_fn=multitask_collate_fn,
     )
+    test_box_fireman_loader = (
+        DataLoader(
+            test_box_fireman_set,
+            batch_size=cfg.BATCH_SIZE,
+            pin_memory=True,
+            num_workers=cfg.NUM_WORKERS // 2,
+            collate_fn=multitask_collate_fn,
+        )
+        if test_box_fireman_set is not None
+        else None
+    )
 
     fusion_mode = getattr(cfg, "FUSION_MODE", "max_norm")
     det_lr_mult = getattr(cfg, "DET_LR_MULT", 1.0)
+    w_df = getattr(cfg, "DET_BRANCH_W_FUSED", 1.0)
+    w_dr = getattr(cfg, "DET_BRANCH_W_RGB", 0.5)
+    w_dt = getattr(cfg, "DET_BRANCH_W_TH", 0.3)
     logging.info("=== RUN MULTI-TASK ===")
     logging.info(
         f"Model: {cfg.MODEL_NAME} ({fusion_mode}) | Res: {cfg.RESOLUTION}x{cfg.RESOLUTION} | "
@@ -142,11 +229,14 @@ def run_multitask(device):
     logging.info(
         f"Loss weights: cls(f={cfg.LOSS_WEIGHT_FUSED}, r={cfg.LOSS_WEIGHT_RGB}, th={cfg.LOSS_WEIGHT_TH}), "
         f"det={getattr(cfg, 'LOSS_WEIGHT_DET', 1.0)} "
-        f"(obj={getattr(cfg, 'DET_W_OBJ', 1.0)}, ciou={getattr(cfg, 'DET_W_CIOU', 1.0)}, l1={getattr(cfg, 'DET_W_L1', 1.0)})"
+        f"(obj={getattr(cfg, 'DET_W_OBJ', 1.0)}, ciou={getattr(cfg, 'DET_W_CIOU', 1.0)}, l1={getattr(cfg, 'DET_W_L1', 1.0)}; "
+        f"branches f={w_df}, r={w_dr}, th={w_dt})"
     )
+    fm_len = len(test_box_fireman_set) if test_box_fireman_set is not None else 0
     logging.info(
         f"Data: train={len(train_set)} | val={len(val_set)} | "
-        f"test_cls={len(test_cls_set)} | test_box={len(test_box_set)}"
+        f"test_cls={len(test_cls_set)} | test_box={len(test_box_set)} | "
+        f"test_box_fireman={fm_len}"
     )
     model = MultiTaskModel(
         model_name=cfg.MODEL_NAME,
@@ -216,27 +306,32 @@ def run_multitask(device):
     logging.info(
         f"=== TEST FINALE - best_model.pth ({best_ep_tag}, miglior Val Cls Loss) ==="
     )
-    cls_res = eval_multitask(
-        model, test_cls_loader, val_cls_loss_fn, device, desc="[Test Cls FLAME3]"
-    )
-    _log_cls_metrics(cls_res["cls"], title="CLS - FLAME3")
-
-    box_res = eval_multitask(
-        model, test_box_loader, val_cls_loss_fn, device, desc="[Test Det RGBT-3M]"
-    )
-    _log_det_metrics(box_res["det"], title="DET - RGBT-3M")
-
     vis_path = os.path.join(cfg.SAVE_DIR, "det_samples_best_model.png")
-    save_detection_samples(
-        model, test_box_set, vis_path, device, num_samples=8, score_thresh=0.30
+    vis_fm_path = os.path.join(cfg.SAVE_DIR, "det_samples_fireman_best_model.png")
+    _evaluate_multitask_checkpoint(
+        model,
+        device,
+        val_cls_loss_fn,
+        test_cls_loader,
+        test_box_loader,
+        test_box_set,
+        vis_path,
+        test_box_fireman_loader=test_box_fireman_loader,
+        test_box_fireman_set=test_box_fireman_set,
+        vis_fireman_path=vis_fm_path,
     )
 
     best_det_path = os.path.join(cfg.SAVE_DIR, "best_det_model.pth")
     vis_det_path = os.path.join(cfg.SAVE_DIR, "det_samples_best_det_model.png")
+    vis_fm_det_path = os.path.join(
+        cfg.SAVE_DIR, "det_samples_fireman_best_det_model.png"
+    )
     if os.path.exists(best_det_path):
         if best_ep is not None and best_det_ep == best_ep:
             if os.path.exists(vis_path):
                 shutil.copy2(vis_path, vis_det_path)
+            if os.path.exists(vis_fm_path):
+                shutil.copy2(vis_fm_path, vis_fm_det_path)
             logging.info("-" * 86)
             logging.info(
                 f"best_det_model.pth coincide con best_model.pth ({best_det_tag}): valutazione identica."
@@ -247,16 +342,17 @@ def run_multitask(device):
             logging.info(
                 f"=== TEST FINALE - best_det_model.pth ({best_det_tag}, miglior Val AP@0.50) ==="
             )
-            cls_det_res = eval_multitask(
-                model, test_cls_loader, val_cls_loss_fn, device, desc="[Test Cls best_det]"
-            )
-            _log_cls_metrics(cls_det_res["cls"], title="CLS - FLAME3")
-            box_det_res = eval_multitask(
-                model, test_box_loader, val_cls_loss_fn, device, desc="[Test Det best_det]"
-            )
-            _log_det_metrics(box_det_res["det"], title="DET - RGBT-3M")
-            save_detection_samples(
-                model, test_box_set, vis_det_path, device, num_samples=8, score_thresh=0.30
+            _evaluate_multitask_checkpoint(
+                model,
+                device,
+                val_cls_loss_fn,
+                test_cls_loader,
+                test_box_loader,
+                test_box_set,
+                vis_det_path,
+                test_box_fireman_loader=test_box_fireman_loader,
+                test_box_fireman_set=test_box_fireman_set,
+                vis_fireman_path=vis_fm_det_path,
             )
 
 

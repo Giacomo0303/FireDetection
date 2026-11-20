@@ -2,6 +2,7 @@ import argparse
 import csv
 import os
 import re
+import xml.etree.ElementTree as ET
 from random import seed, shuffle
 
 import config as cfg
@@ -22,6 +23,25 @@ RGBT3M_SPLIT_VIDEOS = {
     "test": {"video4", "video9"},
 }
 
+FIREMAN_MC_PAIRS = {
+    "train": {
+        "video_009": "video_t_01",
+        "video_010": "video_t_02",
+        "video_011": "video_t_03",
+        "video_012": "video_t_04",
+        "video_013": "video_t_05",
+        "video_015": "video_t_06",
+    },
+    "val": {
+        "video_002": "video_t_01",
+        "video_005": "video_t_02",
+    },
+    "test": {
+        "video_002": "video_t_01",
+        "video_003": "video_t_02",
+    },
+}
+
 
 def _natural_sort_key(path_or_name):
     parts = re.split(r"(\d+)", os.path.basename(path_or_name))
@@ -40,7 +60,7 @@ def _has_fire_bbox(label_path):
 
 
 def _to_cls_only_rows(pairs):
-    return [(rgb, th, float(lbl), 1, "", 0) for rgb, th, lbl in pairs]
+    return [(rgb, th, float(lbl), 1, "", 0, "") for rgb, th, lbl in pairs]
 
 
 def _assign_rgbt3m_has_cls(has_fire, target_split, fire_counter, train_cls_step, val_cls_step):
@@ -122,7 +142,7 @@ def process_rgbt3m_multitask(
                     has_fire, target_split, fire_counters[target_split], train_cls_step, val_cls_step
                 )
                 splits[target_split].append(
-                    (rgb_path, thermal_path, label, has_cls, bbox_path, 1)
+                    (rgb_path, thermal_path, label, has_cls, bbox_path, 1, "")
                 )
         else:
             target_split = video_to_split[key]
@@ -132,9 +152,153 @@ def process_rgbt3m_multitask(
                     has_fire, target_split, fire_counter, train_cls_step, val_cls_step
                 )
                 splits[target_split].append(
-                    (rgb_path, thermal_path, label, has_cls, bbox_path, 1)
+                    (rgb_path, thermal_path, label, has_cls, bbox_path, 1, "")
                 )
 
+    return splits
+
+
+def _parse_cvat_fire_boxes(xml_path):
+    """Estrae le sole bbox 'fire_region' da annotations.xml CVAT in formato YOLO normalizzato."""
+    root = ET.parse(xml_path).getroot()
+    frames = []
+    for ch in root.findall("image"):
+        w = float(ch.attrib["width"])
+        h = float(ch.attrib["height"])
+        stem = os.path.splitext(ch.attrib["name"])[0]
+        fire_boxes = []
+        for bx in ch.findall("box"):
+            if bx.attrib.get("label") != "fire_region":
+                continue
+            x1 = max(0.0, min(w, float(bx.attrib["xtl"])))
+            y1 = max(0.0, min(h, float(bx.attrib["ytl"])))
+            x2 = max(0.0, min(w, float(bx.attrib["xbr"])))
+            y2 = max(0.0, min(h, float(bx.attrib["ybr"])))
+            bw = (x2 - x1) / w
+            bh = (y2 - y1) / h
+            if bw <= 1e-4 or bh <= 1e-4:
+                continue
+            cx = 0.5 * (x1 + x2) / w
+            cy = 0.5 * (y1 + y2) / h
+            fire_boxes.append((cx, cy, bw, bh))
+        frames.append(
+            {"stem": stem, "name_jpg": f"{stem}.jpg", "fire_boxes": fire_boxes}
+        )
+    frames.sort(key=lambda d: _natural_sort_key(d["stem"]))
+    return frames
+
+
+def _write_yolo_fire_txt(txt_path, boxes_yolo):
+    if not boxes_yolo:
+        return ""
+    os.makedirs(os.path.dirname(txt_path), exist_ok=True)
+    with open(txt_path, "w") as f:
+        for cx, cy, bw, bh in boxes_yolo:
+            f.write(f"1 {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}\n")
+    return txt_path
+
+
+def process_fireman_multiclass_det(force_cache=False):
+    """Prepara FireMan Multiclass: coppie RGB+T (con ignore mask termica) + solo-RGB + test RGB."""
+    mc_base = os.path.join(data_path, "FireMan-UAV-RGBT", "Multiclass")
+    rgb_root = os.path.join(mc_base, "Unimodal", "rgb")
+    th_root = os.path.join(mc_base, "Unimodal", "thermal")
+    th_wh_root = os.path.join(mc_base, "Unimodal", "thermal_whitehot")
+    lbl_root = os.path.join(mc_base, "labels_det")
+
+    splits = {"train": [], "test_fireman": []}
+    cache_tasks = []
+
+    # 1. Train: coppie allineate RGB+T (ignore mask su macro-box termiche) + video 4K/1080p solo-RGB
+    train_rgb_dir = os.path.join(rgb_root, "train")
+    train_pairs = FIREMAN_MC_PAIRS["train"]
+    for vname in sorted(os.listdir(train_rgb_dir), key=_natural_sort_key):
+        vdir = os.path.join(train_rgb_dir, vname)
+        xml_path = os.path.join(vdir, "annotations.xml")
+        img_dir = os.path.join(vdir, "images")
+        if not (os.path.isfile(xml_path) and os.path.isdir(img_dir)):
+            continue
+
+        rgb_frames = _parse_cvat_fire_boxes(xml_path)
+        if vname in train_pairs:
+            tvname = train_pairs[vname]
+            tdir = os.path.join(th_root, "train", tvname)
+            txml_path = os.path.join(tdir, "annotations.xml")
+            timg_dir = os.path.join(tdir, "images")
+            twh_dir = os.path.join(th_wh_root, "train", tvname)
+            th_by_stem = {fr["stem"]: fr for fr in _parse_cvat_fire_boxes(txml_path)}
+
+            matched = [
+                fr
+                for fr in rgb_frames
+                if fr["stem"] in th_by_stem
+                and os.path.isfile(os.path.join(img_dir, fr["name_jpg"]))
+                and os.path.isfile(os.path.join(timg_dir, fr["name_jpg"]))
+            ]
+            step = 8 if any(fr["fire_boxes"] for fr in matched) else 20
+            for fr in matched[::step]:
+                stem = fr["stem"]
+                name_jpg = fr["name_jpg"]
+                rgb_path = os.path.join(img_dir, name_jpg)
+                src_th = os.path.join(timg_dir, name_jpg)
+                dst_th = os.path.join(twh_dir, name_jpg)
+                cache_tasks.append(("fireman_mc", src_th, dst_th))
+
+                bbox_path = _write_yolo_fire_txt(
+                    os.path.join(lbl_root, "rgb", "train", vname, f"{stem}.txt"),
+                    fr["fire_boxes"],
+                )
+                ign_path = _write_yolo_fire_txt(
+                    os.path.join(
+                        lbl_root, "thermal_ignore", "train", tvname, f"{stem}.txt"
+                    ),
+                    th_by_stem[stem]["fire_boxes"],
+                )
+                label = 1.0 if fr["fire_boxes"] else 0.0
+                splits["train"].append(
+                    (rgb_path, dst_th, label, 0, bbox_path, 1, ign_path)
+                )
+        else:
+            valid = [
+                fr
+                for fr in rgb_frames
+                if os.path.isfile(os.path.join(img_dir, fr["name_jpg"]))
+            ]
+            step = 10 if any(fr["fire_boxes"] for fr in valid) else 15
+            for fr in valid[::step]:
+                stem = fr["stem"]
+                rgb_path = os.path.join(img_dir, fr["name_jpg"])
+                bbox_path = _write_yolo_fire_txt(
+                    os.path.join(lbl_root, "rgb", "train", vname, f"{stem}.txt"),
+                    fr["fire_boxes"],
+                )
+                label = 1.0 if fr["fire_boxes"] else 0.0
+                splits["train"].append((rgb_path, "", label, 0, bbox_path, 1, ""))
+
+    # 2. Test ufficiale FireMan RGB (solo detection RGB su det_rgb)
+    test_rgb_dir = os.path.join(rgb_root, "test")
+    for vname in sorted(os.listdir(test_rgb_dir), key=_natural_sort_key):
+        vdir = os.path.join(test_rgb_dir, vname)
+        xml_path = os.path.join(vdir, "annotations.xml")
+        img_dir = os.path.join(vdir, "images")
+        if not (os.path.isfile(xml_path) and os.path.isdir(img_dir)):
+            continue
+        rgb_frames = [
+            fr
+            for fr in _parse_cvat_fire_boxes(xml_path)
+            if os.path.isfile(os.path.join(img_dir, fr["name_jpg"]))
+        ]
+        for fr in rgb_frames[::5]:
+            stem = fr["stem"]
+            rgb_path = os.path.join(img_dir, fr["name_jpg"])
+            bbox_path = _write_yolo_fire_txt(
+                os.path.join(lbl_root, "rgb", "test", vname, f"{stem}.txt"),
+                fr["fire_boxes"],
+            )
+            label = 1.0 if fr["fire_boxes"] else 0.0
+            splits["test_fireman"].append((rgb_path, "", label, 0, bbox_path, 1, ""))
+
+    ensure_thermal_cache_batch(cache_tasks, force=force_cache)
     return splits
 
 
@@ -146,10 +310,14 @@ def _summarize(name, rows):
     n_box = sum(r[5] for r in rows)
     n_box_fire = sum(1 for r in rows if r[5] == 1 and r[2] == 1.0)
     n_box_neg = sum(1 for r in rows if r[5] == 1 and r[2] == 0.0)
+    n_det_rgbt = sum(1 for r in rows if r[5] == 1 and bool(r[1]))
+    n_det_rgb = sum(1 for r in rows if r[5] == 1 and not r[1])
+    n_ign = sum(1 for r in rows if r[5] == 1 and bool(r[6]))
     print(
-        f"[{name:12s}] tot={n_tot:5d} | "
+        f"[{name:18s}] tot={n_tot:5d} | "
         f"cls={n_cls:4d} (pos={n_cls_pos:4d}, neg={n_cls_neg:4d}) | "
-        f"det={n_box:4d} (fire={n_box_fire:4d}, smoke_only={n_box_neg:4d})"
+        f"det={n_box:4d} (fire={n_box_fire:4d}, neg={n_box_neg:4d}, "
+        f"rgbt={n_det_rgbt:4d}, rgb_only={n_det_rgb:4d}, ign={n_ign:4d})"
     )
 
 
@@ -166,6 +334,7 @@ def main(force_cache=False):
         official_val_mod=7,
         force_cache=force_cache,
     )
+    fireman_mc = process_fireman_multiclass_det(force_cache=force_cache)
 
     train_rows = [
         *_to_cls_only_rows(flame2["train"]),
@@ -173,6 +342,7 @@ def main(force_cache=False):
         *_to_cls_only_rows(cart_samples),
         *_to_cls_only_rows(unimodal_rgb),
         *rgbt3m["train"],
+        *fireman_mc["train"],
     ]
     val_rows = [
         *_to_cls_only_rows(flame2["val"]),
@@ -185,12 +355,21 @@ def main(force_cache=False):
     seed(42)
     shuffle(train_rows)
 
-    header = ["rgb_path", "thermal_path", "label", "has_cls", "bbox_path", "has_bbox"]
+    header = [
+        "rgb_path",
+        "thermal_path",
+        "label",
+        "has_cls",
+        "bbox_path",
+        "has_bbox",
+        "ignore_bbox_path",
+    ]
     out_files = [
         ("train_det.csv", train_rows),
         ("val_det.csv", val_rows),
         ("test_cls_det.csv", test_cls_rows),
         ("test_box_det.csv", test_box_rows),
+        ("test_box_fireman.csv", fireman_mc["test_fireman"]),
     ]
 
     for fname, rows in out_files:

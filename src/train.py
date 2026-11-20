@@ -359,6 +359,14 @@ def _det_loss_weights():
     )
 
 
+def _det_branch_weights():
+    return (
+        getattr(cfg, "DET_BRANCH_W_FUSED", 1.0),
+        getattr(cfg, "DET_BRANCH_W_RGB", 0.5),
+        getattr(cfg, "DET_BRANCH_W_TH", 0.3),
+    )
+
+
 def train_multitask_epoch(
     model, train_loader, cls_loss_fn, optimizer, scaler, device, epoch=1
 ):
@@ -367,6 +375,7 @@ def train_multitask_epoch(
     w_rgb = getattr(cfg, "LOSS_WEIGHT_RGB", 1.0)
     w_th = getattr(cfg, "LOSS_WEIGHT_TH", 1.0)
     w_det, w_obj, w_ciou, w_l1, f_alpha, f_gamma, f_beta = _det_loss_weights()
+    w_det_fus, w_det_rgb, w_det_th = _det_branch_weights()
     smoothing = getattr(cfg, "LABEL_SMOOTHING", 0.0)
     grad_clip = getattr(cfg, "GRAD_CLIP_NORM", 10.0)
 
@@ -385,7 +394,7 @@ def train_multitask_epoch(
     device_type = "cuda" if "cuda" in str(device) else "cpu"
     pbar = tqdm(train_loader, desc=f"Epoca {epoch:02d} [Train MT]", leave=False)
 
-    for x, y, has_th, has_cls, has_bbox, boxes_list in pbar:
+    for x, y, has_th, has_cls, has_bbox, boxes_list, ignore_boxes_list in pbar:
         x = x.to(device, non_blocking=True)
         y = y.to(device, non_blocking=True)
         has_th = has_th.to(device, non_blocking=True)
@@ -396,7 +405,7 @@ def train_multitask_epoch(
         optimizer.zero_grad(set_to_none=True)
 
         with torch.amp.autocast(device_type=device_type, dtype=torch.float16):
-            output = model(x)
+            output = model(x, has_th=has_th)
             cls_rgb_mask = has_cls
             cls_th_mask = has_cls & has_th
 
@@ -408,17 +417,60 @@ def train_multitask_epoch(
             l_cls_tot = w_fused * l_fus + w_rgb * l_rgb + w_th * l_th
 
         # Detection loss in float32 fuori da autocast per stabilita' numerica su micro-box
-        l_det, det_parts = compute_detection_loss(
+        mask_det_fused = has_bbox & has_th
+        mask_det_rgb = has_bbox
+        mask_det_th = has_bbox & has_th
+
+        l_det_fus, det_parts_fus = compute_detection_loss(
             output["det"],
             boxes_list,
-            has_bbox,
+            mask_det_fused,
             w_obj=w_obj,
             w_ciou=w_ciou,
             w_l1=w_l1,
             focal_alpha=f_alpha,
             focal_gamma=f_gamma,
             focal_beta=f_beta,
+            ignore_boxes_list=ignore_boxes_list,
         )
+        l_det_rgb, det_parts_rgb = compute_detection_loss(
+            output["det_rgb"],
+            boxes_list,
+            mask_det_rgb,
+            w_obj=w_obj,
+            w_ciou=w_ciou,
+            w_l1=w_l1,
+            focal_alpha=f_alpha,
+            focal_gamma=f_gamma,
+            focal_beta=f_beta,
+            ignore_boxes_list=None,
+        )
+        l_det_th, _ = compute_detection_loss(
+            output["det_thermal"],
+            boxes_list,
+            mask_det_th,
+            w_obj=w_obj,
+            w_ciou=w_ciou,
+            w_l1=w_l1,
+            focal_alpha=f_alpha,
+            focal_gamma=f_gamma,
+            focal_beta=f_beta,
+            ignore_boxes_list=ignore_boxes_list,
+        )
+
+        det_w_sum = (
+            (w_det_fus if mask_det_fused.any() else 0.0)
+            + (w_det_rgb if mask_det_rgb.any() else 0.0)
+            + (w_det_th if mask_det_th.any() else 0.0)
+        )
+        if det_w_sum > 0.0:
+            l_det = (
+                w_det_fus * l_det_fus + w_det_rgb * l_det_rgb + w_det_th * l_det_th
+            ) / det_w_sum
+            det_parts = det_parts_fus if mask_det_fused.any() else det_parts_rgb
+        else:
+            l_det = output["det"].sum() * 0.0
+            det_parts = det_parts_fus
 
         loss = l_cls_tot + w_det * l_det
         scaler.scale(loss).backward()
@@ -462,7 +514,7 @@ def train_multitask_epoch(
     }
 
 
-def eval_multitask(model, loader, cls_loss_fn, device, desc="[Eval MT]"):
+def eval_multitask(model, loader, cls_loss_fn, device, desc="[Eval MT]", det_key="det"):
     model.eval()
     w_det, w_obj, w_ciou, w_l1, f_alpha, f_gamma, f_beta = _det_loss_weights()
 
@@ -487,7 +539,7 @@ def eval_multitask(model, loader, cls_loss_fn, device, desc="[Eval MT]"):
     pbar = tqdm(loader, desc=desc, leave=False)
 
     with torch.no_grad():
-        for x, y, has_th, has_cls, has_bbox, boxes_list in pbar:
+        for x, y, has_th, has_cls, has_bbox, boxes_list, ignore_boxes_list in pbar:
             x = x.to(device, non_blocking=True)
             y = y.to(device, non_blocking=True)
             has_th = has_th.to(device, non_blocking=True)
@@ -495,7 +547,7 @@ def eval_multitask(model, loader, cls_loss_fn, device, desc="[Eval MT]"):
             has_bbox = has_bbox.to(device, non_blocking=True)
 
             with torch.amp.autocast(device_type=device_type, dtype=torch.float16):
-                output = model(x)
+                output = model(x, has_th=has_th)
 
             y_float = y.float()
             y_int = y.long()
@@ -520,24 +572,27 @@ def eval_multitask(model, loader, cls_loss_fn, device, desc="[Eval MT]"):
                         m_th, output["thermal"][th_mask], y_int[th_mask]
                     )
 
-            if has_bbox.any():
+            det_mask = has_bbox if det_key == "det_rgb" else (has_bbox & has_th)
+            if det_mask.any():
+                ign_eval = None if det_key == "det_rgb" else ignore_boxes_list
                 l_det, det_parts = compute_detection_loss(
-                    output["det"],
+                    output[det_key],
                     boxes_list,
-                    has_bbox,
+                    det_mask,
                     w_obj=w_obj,
                     w_ciou=w_ciou,
                     w_l1=w_l1,
                     focal_alpha=f_alpha,
                     focal_gamma=f_gamma,
                     focal_beta=f_beta,
+                    ignore_boxes_list=ign_eval,
                 )
                 sum_det += l_det.item()
                 sum_obj += det_parts["obj"]
                 sum_ciou += det_parts["ciou"]
                 sum_l1 += det_parts["l1"]
                 n_det += 1
-                det_eval.update(output["det"], boxes_list, has_bbox)
+                det_eval.update(output[det_key], boxes_list, det_mask)
 
     cls_res = None
     if n_cls_rgb > 0:
@@ -757,10 +812,42 @@ def train_multitask(
     return model, history
 
 
-def save_detection_samples(
-    model, dataset, save_path, device, num_samples=8, score_thresh=0.30
+def _draw_detection_panel(
+    ax, img_arr, cmap, gt_boxes_np, pred_boxes_np, pred_scores_np, title
 ):
-    """Salva una griglia di esempi test (RGB | Termico) con bbox GT (verde) e predette (rosso)."""
+    ax.imshow(img_arr, cmap=cmap)
+    for x1, y1, x2, y2 in gt_boxes_np:
+        rect = patches.Rectangle(
+            (x1, y1), x2 - x1, y2 - y1, linewidth=1.6, edgecolor="lime", facecolor="none"
+        )
+        ax.add_patch(rect)
+    for (x1, y1, x2, y2), sc in zip(pred_boxes_np, pred_scores_np):
+        rect = patches.Rectangle(
+            (x1, y1),
+            x2 - x1,
+            y2 - y1,
+            linewidth=1.4,
+            edgecolor="red",
+            linestyle="--",
+            facecolor="none",
+        )
+        ax.add_patch(rect)
+        ax.text(
+            x1,
+            max(2, y1 - 3),
+            f"{sc:.2f}",
+            color="red",
+            fontsize=7,
+            bbox=dict(facecolor="black", alpha=0.5, pad=0.5, edgecolor="none"),
+        )
+    ax.set_title(title, fontsize=8)
+    ax.axis("off")
+
+
+def save_detection_samples(
+    model, dataset, save_path, device, num_samples=8, score_thresh=0.30, det_key="det"
+):
+    """Salva una griglia di esempi test (RGB | Termico o RGB-only) con bbox GT e predette."""
     model.eval()
     n_tot = len(dataset)
     if n_tot == 0:
@@ -782,58 +869,70 @@ def save_detection_samples(
 
     mean_rgb = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
     std_rgb = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
-
-    rows = len(chosen)
-    fig, axes = plt.subplots(rows, 2, figsize=(8, 3.2 * rows))
-    if rows == 1:
-        axes = [axes]
-
     res = dataset.resolution
+    cls_key = "rgb" if det_key == "det_rgb" else "fused"
+
+    items = []
     with torch.no_grad():
-        for r_idx, ds_idx in enumerate(chosen):
-            rgbt, _, _, _, _, gt_boxes = dataset[ds_idx]
-            out = model(rgbt.unsqueeze(0).to(device))
+        for ds_idx in chosen:
+            rgbt, _, has_th_t, _, _, gt_boxes, _ = dataset[ds_idx]
+            has_th_flag = bool(has_th_t.item())
+            out = model(
+                rgbt.unsqueeze(0).to(device), has_th=has_th_t.unsqueeze(0).to(device)
+            )
             pred_boxes, pred_scores = decode_predictions(
-                out["det"], score_thresh=score_thresh, nms_iou=0.50
+                out[det_key], score_thresh=score_thresh, nms_iou=0.50
             )[0]
-            clf_prob = torch.sigmoid(out["fused"]).item()
+            clf_prob = torch.sigmoid(out[cls_key]).item()
+            fname = os.path.basename(dataset.data.iloc[ds_idx]["rgb_path"])
+            items.append(
+                {
+                    "rgb": (rgbt[:3] * std_rgb + mean_rgb).clamp(0.0, 1.0).permute(1, 2, 0).numpy(),
+                    "th": (rgbt[3] * 0.5 + 0.5).clamp(0.0, 1.0).numpy(),
+                    "has_th": has_th_flag,
+                    "gt": (gt_boxes * res).numpy(),
+                    "pred": (pred_boxes.cpu() * res).numpy(),
+                    "scores": pred_scores.cpu().numpy(),
+                    "fname": fname,
+                    "p_cls": clf_prob,
+                }
+            )
 
-            rgb_vis = (rgbt[:3] * std_rgb + mean_rgb).clamp(0.0, 1.0).permute(1, 2, 0).numpy()
-            th_vis = (rgbt[3] * 0.5 + 0.5).clamp(0.0, 1.0).numpy()
-
-            pred_boxes_np = (pred_boxes.cpu() * res).numpy()
-            pred_scores_np = pred_scores.cpu().numpy()
-            gt_boxes_np = (gt_boxes * res).numpy()
-
+    show_thermal = any(it["has_th"] for it in items)
+    if show_thermal:
+        n_rows = len(items)
+        fig, axes = plt.subplots(n_rows, 2, figsize=(8, 3.2 * n_rows), squeeze=False)
+        for r_idx, it in enumerate(items):
             for c_idx, (img_arr, cmap, title_prefix) in enumerate(
-                [(rgb_vis, None, "RGB"), (th_vis, "inferno", "Thermal")]
+                [(it["rgb"], None, "RGB"), (it["th"], "inferno", "Thermal")]
             ):
-                ax = axes[r_idx][c_idx]
-                ax.imshow(img_arr, cmap=cmap)
-                for x1, y1, x2, y2 in gt_boxes_np:
-                    rect = patches.Rectangle(
-                        (x1, y1), x2 - x1, y2 - y1, linewidth=1.6, edgecolor="lime", facecolor="none"
-                    )
-                    ax.add_patch(rect)
-                for (x1, y1, x2, y2), sc in zip(pred_boxes_np, pred_scores_np):
-                    rect = patches.Rectangle(
-                        (x1, y1), x2 - x1, y2 - y1, linewidth=1.4, edgecolor="red", linestyle="--", facecolor="none"
-                    )
-                    ax.add_patch(rect)
-                    ax.text(
-                        x1,
-                        max(2, y1 - 3),
-                        f"{sc:.2f}",
-                        color="red",
-                        fontsize=7,
-                        bbox=dict(facecolor="black", alpha=0.5, pad=0.5, edgecolor="none"),
-                    )
-                fname = os.path.basename(dataset.data.iloc[ds_idx]["rgb_path"])
-                ax.set_title(
-                    f"{title_prefix} | {fname} | p_cls={clf_prob:.2f} | GT={len(gt_boxes_np)} Pred={len(pred_boxes_np)}",
-                    fontsize=8,
+                _draw_detection_panel(
+                    axes[r_idx, c_idx],
+                    img_arr,
+                    cmap,
+                    it["gt"],
+                    it["pred"],
+                    it["scores"],
+                    f"{title_prefix} | {it['fname']} | p_cls={it['p_cls']:.2f} | GT={len(it['gt'])} Pred={len(it['pred'])}",
                 )
+    else:
+        n_rows = (len(items) + 1) // 2
+        fig, axes = plt.subplots(n_rows, 2, figsize=(8, 3.2 * n_rows), squeeze=False)
+        for idx in range(n_rows * 2):
+            ax = axes[idx // 2, idx % 2]
+            if idx >= len(items):
                 ax.axis("off")
+                continue
+            it = items[idx]
+            _draw_detection_panel(
+                ax,
+                it["rgb"],
+                None,
+                it["gt"],
+                it["pred"],
+                it["scores"],
+                f"RGB | {it['fname']} | p_cls={it['p_cls']:.2f} | GT={len(it['gt'])} Pred={len(it['pred'])}",
+            )
 
     plt.tight_layout()
     plt.savefig(save_path, dpi=180)

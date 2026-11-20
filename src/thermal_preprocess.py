@@ -28,6 +28,13 @@ FIREMAN_OSD_VIDEOS = {
     "dji_video_008",
     "dji_video_009",
 }
+FIREMAN_MC_OSD_VIDEOS = {
+    "train/video_t_01",
+    "train/video_t_02",
+    "train/video_t_03",
+    "val/video_t_01",
+    "test/video_t_01",
+}
 
 
 def _mask_osd_box(gray_f32, x1, y1, x2, y2, text_delta=20.0, ignore_zero_border=False):
@@ -246,6 +253,14 @@ def _process_one_task(task):
         vid_id = os.path.basename(os.path.dirname(os.path.dirname(src_path)))
         wh = convert_fireman_thermal_to_whitehot(
             rgb, mask_osd=(vid_id in FIREMAN_OSD_VIDEOS)
+        )
+    elif kind == "fireman_mc":
+        rgb = np.array(Image.open(src_path).convert("RGB"))
+        vid_dir = os.path.dirname(os.path.dirname(src_path))
+        vid_id = os.path.basename(vid_dir)
+        split_name = os.path.basename(os.path.dirname(vid_dir))
+        wh = convert_fireman_thermal_to_whitehot(
+            rgb, mask_osd=(f"{split_name}/{vid_id}" in FIREMAN_MC_OSD_VIDEOS)
         )
     elif kind == "rgbt3m":
         gray = np.array(Image.open(src_path).convert("L"))
