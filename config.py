@@ -1,6 +1,7 @@
 DATA_PATH = "/home/giacomo/Code/FireDet/Data"
-SAVE_DIR = "checkpoints"
-LOG_FILE = "log.txt"
+TASK_MODE = "multitask"  # "multitask" o "classification"
+SAVE_DIR = "checkpoints_multitask"
+LOG_FILE = "log_multitask.txt"
 
 MODEL_NAME = "resnet18"
 PRETRAINED = True
@@ -9,23 +10,36 @@ NUM_CLASSES = 1
 DROP_RATE = 0.4
 DROP_PATH_RATE = 0.2
 
-DUAL_BRANCH = False
+DUAL_BRANCH = True
 SINGLE_CLS = True
-FUSION_MODE = "prod_norm"
+FUSION_MODE = "max_norm"
+LOSS_CLASS_WEIGHT = 1.0
 LOSS_WEIGHT_FUSED = 1.0
 LOSS_WEIGHT_RGB = 1.0
 LOSS_WEIGHT_TH = 1.0
+LABEL_SMOOTHING = 0.0
 
-RESOLUTION = 256
-BATCH_SIZE = 16
-NUM_WORKERS = 4
+# Detection (loss multi-task)
+LOSS_WEIGHT_DET = 1.0
+DET_W_OBJ = 1.0
+DET_W_CIOU = 5.0
+DET_W_L1 = 1.0
+DET_FOCAL_ALPHA = 0.25
+DET_FOCAL_GAMMA = 2.0
+DET_FOCAL_BETA = 4.0
+GRAD_CLIP_NORM = 10.0
 
-NUM_EPOCHS = 100
+RESOLUTION = 640
+BATCH_SIZE = 40
+NUM_WORKERS = 8
+
+NUM_EPOCHS = 50
 LEARNING_RATE = 1e-5
+DET_LR_MULT = 10.0
 WEIGHT_DECAY = 1e-2
-PATIENCE = 10
+PATIENCE = 6
 SCHEDULER_FACTOR = 0.5
 SCHEDULER_PATIENCE = 3
-MIN_LR = 2.5e-6
+MIN_LR = 1e-6
 DEVICE = "cuda"
 MODE = "thermal"

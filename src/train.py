@@ -1,9 +1,11 @@
 import logging
 import os
+import time
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import matplotlib.patches as patches
 import torch
 from tqdm import tqdm
 from torchmetrics.classification import (
@@ -15,6 +17,11 @@ from torchmetrics.classification import (
 )
 
 import config as cfg
+from src.detection import (
+    DetectionEvaluator,
+    compute_detection_loss,
+    decode_predictions,
+)
 
 
 def _create_branch_metrics(device):
@@ -73,9 +80,16 @@ def train_epoch(model, train_loader, loss_fn, optimizer, scaler, device, epoch=1
     w_th = getattr(cfg, "LOSS_WEIGHT_TH", 0.5)
 
     pbar = tqdm(train_loader, desc=f"Epoca {epoch:02d} [Train]", leave=False)
-    for x, y in pbar:
-        x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
-        y_float = y.float()
+    for batch in pbar:
+        x = batch[0].to(device, non_blocking=True)
+        y = batch[1].to(device, non_blocking=True)
+        has_th = (
+            batch[2].to(device, non_blocking=True)
+            if len(batch) > 2
+            else torch.ones_like(y, dtype=torch.bool)
+        )
+        smoothing = getattr(cfg, "LABEL_SMOOTHING", 0.1)
+        y_float = y.float() * (1.0 - smoothing) + 0.5 * smoothing
 
         optimizer.zero_grad(set_to_none=True)
 
@@ -84,9 +98,16 @@ def train_epoch(model, train_loader, loss_fn, optimizer, scaler, device, epoch=1
             output = model(x)
             if isinstance(output, dict):
                 is_dual = True
-                l_fused = loss_fn(output["fused"], y_float)
                 l_rgb = loss_fn(output["rgb"], y_float)
-                l_th = loss_fn(output["thermal"], y_float)
+                if has_th.all():
+                    l_fused = loss_fn(output["fused"], y_float)
+                    l_th = loss_fn(output["thermal"], y_float)
+                elif has_th.any():
+                    l_fused = loss_fn(output["fused"][has_th], y_float[has_th])
+                    l_th = loss_fn(output["thermal"][has_th], y_float[has_th])
+                else:
+                    l_fused = torch.zeros((), device=device, dtype=l_rgb.dtype)
+                    l_th = torch.zeros((), device=device, dtype=l_rgb.dtype)
                 loss = w_fused * l_fused + w_rgb * l_rgb + w_th * l_th
             else:
                 logits = output.squeeze(1)
@@ -141,8 +162,8 @@ def eval_model(model, val_loader, loss_fn, device):
 
     pbar = tqdm(val_loader, desc="[Validation]", leave=False)
     with torch.no_grad():
-        for x, y in pbar:
-            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+        for batch in pbar:
+            x, y = batch[0].to(device, non_blocking=True), batch[1].to(device, non_blocking=True)
             y_float = y.float()
             y_int = y.long()
 
@@ -187,6 +208,7 @@ def train_model(
     train_loader,
     val_loader,
     loss_fn,
+    val_loss_fn,
     optimizer,
     num_epochs,
     device,
@@ -217,7 +239,7 @@ def train_model(
         train_res = train_epoch(
             model, train_loader, loss_fn, optimizer, scaler, device, epoch=epoch
         )
-        val_metrics = eval_model(model, val_loader, loss_fn, device)
+        val_metrics = eval_model(model, val_loader, val_loss_fn, device)
 
         if isinstance(train_res, dict):
             train_loss_fused = train_res["loss_fused"]
@@ -315,3 +337,505 @@ def train_model(
     logging.info(f"Grafico delle loss salvato in: {plot_path}")
 
     return model, history
+
+
+def _masked_bce_loss(loss_fn, logits, targets, mask):
+    if mask.all():
+        return loss_fn(logits, targets)
+    if mask.any():
+        return loss_fn(logits[mask], targets[mask])
+    return logits.sum() * 0.0
+
+
+def _det_loss_weights():
+    return (
+        getattr(cfg, "LOSS_WEIGHT_DET", 1.0),
+        getattr(cfg, "DET_W_OBJ", 1.0),
+        getattr(cfg, "DET_W_CIOU", 5.0),
+        getattr(cfg, "DET_W_L1", 1.0),
+        getattr(cfg, "DET_FOCAL_ALPHA", 0.25),
+        getattr(cfg, "DET_FOCAL_GAMMA", 2.0),
+        getattr(cfg, "DET_FOCAL_BETA", 4.0),
+    )
+
+
+def train_multitask_epoch(
+    model, train_loader, cls_loss_fn, optimizer, scaler, device, epoch=1
+):
+    model.train()
+    w_fused = getattr(cfg, "LOSS_WEIGHT_FUSED", 1.0)
+    w_rgb = getattr(cfg, "LOSS_WEIGHT_RGB", 1.0)
+    w_th = getattr(cfg, "LOSS_WEIGHT_TH", 1.0)
+    w_det, w_obj, w_ciou, w_l1, f_alpha, f_gamma, f_beta = _det_loss_weights()
+    smoothing = getattr(cfg, "LABEL_SMOOTHING", 0.0)
+    grad_clip = getattr(cfg, "GRAD_CLIP_NORM", 10.0)
+
+    sum_tot = 0.0
+    sum_cls_fus = 0.0
+    sum_cls_rgb = 0.0
+    sum_cls_th = 0.0
+    sum_det = 0.0
+    sum_obj = 0.0
+    sum_ciou = 0.0
+    sum_l1 = 0.0
+    n_cls_batches = 0
+    n_cls_th_batches = 0
+    n_det_batches = 0
+
+    device_type = "cuda" if "cuda" in str(device) else "cpu"
+    pbar = tqdm(train_loader, desc=f"Epoca {epoch:02d} [Train MT]", leave=False)
+
+    for x, y, has_th, has_cls, has_bbox, boxes_list in pbar:
+        x = x.to(device, non_blocking=True)
+        y = y.to(device, non_blocking=True)
+        has_th = has_th.to(device, non_blocking=True)
+        has_cls = has_cls.to(device, non_blocking=True)
+        has_bbox = has_bbox.to(device, non_blocking=True)
+
+        y_float = y.float() * (1.0 - smoothing) + 0.5 * smoothing
+        optimizer.zero_grad(set_to_none=True)
+
+        with torch.amp.autocast(device_type=device_type, dtype=torch.float16):
+            output = model(x)
+            cls_rgb_mask = has_cls
+            cls_th_mask = has_cls & has_th
+
+            l_rgb = _masked_bce_loss(cls_loss_fn, output["rgb"], y_float, cls_rgb_mask)
+            l_fus = _masked_bce_loss(cls_loss_fn, output["fused"], y_float, cls_th_mask)
+            l_th = _masked_bce_loss(
+                cls_loss_fn, output["thermal"], y_float, cls_th_mask
+            )
+            l_cls_tot = w_fused * l_fus + w_rgb * l_rgb + w_th * l_th
+
+        # Detection loss in float32 fuori da autocast per stabilita' numerica su micro-box
+        l_det, det_parts = compute_detection_loss(
+            output["det"],
+            boxes_list,
+            has_bbox,
+            w_obj=w_obj,
+            w_ciou=w_ciou,
+            w_l1=w_l1,
+            focal_alpha=f_alpha,
+            focal_gamma=f_gamma,
+            focal_beta=f_beta,
+        )
+
+        loss = l_cls_tot + w_det * l_det
+        scaler.scale(loss).backward()
+        if grad_clip is not None and grad_clip > 0:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
+        scaler.step(optimizer)
+        scaler.update()
+
+        sum_tot += loss.item()
+        if cls_rgb_mask.any():
+            sum_cls_rgb += l_rgb.item()
+            n_cls_batches += 1
+        if cls_th_mask.any():
+            sum_cls_fus += l_fus.item()
+            sum_cls_th += l_th.item()
+            n_cls_th_batches += 1
+        if has_bbox.any():
+            sum_det += l_det.item()
+            sum_obj += det_parts["obj"]
+            sum_ciou += det_parts["ciou"]
+            sum_l1 += det_parts["l1"]
+            n_det_batches += 1
+
+        pbar.set_postfix(
+            tot=f"{loss.item():.3f}",
+            cls=f"{l_fus.item():.3f}",
+            det=f"{l_det.item():.3f}",
+        )
+
+    n_all = max(len(train_loader), 1)
+    return {
+        "loss_tot": sum_tot / n_all,
+        "loss_cls_fused": sum_cls_fus / max(n_cls_th_batches, 1),
+        "loss_cls_rgb": sum_cls_rgb / max(n_cls_batches, 1),
+        "loss_cls_th": sum_cls_th / max(n_cls_th_batches, 1),
+        "loss_det": sum_det / max(n_det_batches, 1),
+        "loss_det_obj": sum_obj / max(n_det_batches, 1),
+        "loss_det_ciou": sum_ciou / max(n_det_batches, 1),
+        "loss_det_l1": sum_l1 / max(n_det_batches, 1),
+    }
+
+
+def eval_multitask(model, loader, cls_loss_fn, device, desc="[Eval MT]"):
+    model.eval()
+    w_det, w_obj, w_ciou, w_l1, f_alpha, f_gamma, f_beta = _det_loss_weights()
+
+    m_fused = _create_branch_metrics(device)
+    m_rgb = _create_branch_metrics(device)
+    m_th = _create_branch_metrics(device)
+    det_eval = DetectionEvaluator(score_thresh=0.01, nms_iou=0.50)
+
+    sum_cls_fus = 0.0
+    sum_cls_rgb = 0.0
+    sum_cls_th = 0.0
+    n_cls_rgb = 0
+    n_cls_th = 0
+
+    sum_det = 0.0
+    sum_obj = 0.0
+    sum_ciou = 0.0
+    sum_l1 = 0.0
+    n_det = 0
+
+    device_type = "cuda" if "cuda" in str(device) else "cpu"
+    pbar = tqdm(loader, desc=desc, leave=False)
+
+    with torch.no_grad():
+        for x, y, has_th, has_cls, has_bbox, boxes_list in pbar:
+            x = x.to(device, non_blocking=True)
+            y = y.to(device, non_blocking=True)
+            has_th = has_th.to(device, non_blocking=True)
+            has_cls = has_cls.to(device, non_blocking=True)
+            has_bbox = has_bbox.to(device, non_blocking=True)
+
+            with torch.amp.autocast(device_type=device_type, dtype=torch.float16):
+                output = model(x)
+
+            y_float = y.float()
+            y_int = y.long()
+
+            if has_cls.any():
+                l_rgb = cls_loss_fn(output["rgb"][has_cls], y_float[has_cls])
+                sum_cls_rgb += l_rgb.item()
+                n_cls_rgb += 1
+                _update_branch_metrics(m_rgb, output["rgb"][has_cls], y_int[has_cls])
+
+                th_mask = has_cls & has_th
+                if th_mask.any():
+                    l_fus = cls_loss_fn(output["fused"][th_mask], y_float[th_mask])
+                    l_th = cls_loss_fn(output["thermal"][th_mask], y_float[th_mask])
+                    sum_cls_fus += l_fus.item()
+                    sum_cls_th += l_th.item()
+                    n_cls_th += 1
+                    _update_branch_metrics(
+                        m_fused, output["fused"][th_mask], y_int[th_mask]
+                    )
+                    _update_branch_metrics(
+                        m_th, output["thermal"][th_mask], y_int[th_mask]
+                    )
+
+            if has_bbox.any():
+                l_det, det_parts = compute_detection_loss(
+                    output["det"],
+                    boxes_list,
+                    has_bbox,
+                    w_obj=w_obj,
+                    w_ciou=w_ciou,
+                    w_l1=w_l1,
+                    focal_alpha=f_alpha,
+                    focal_gamma=f_gamma,
+                    focal_beta=f_beta,
+                )
+                sum_det += l_det.item()
+                sum_obj += det_parts["obj"]
+                sum_ciou += det_parts["ciou"]
+                sum_l1 += det_parts["l1"]
+                n_det += 1
+                det_eval.update(output["det"], boxes_list, has_bbox)
+
+    cls_res = None
+    if n_cls_rgb > 0:
+        cls_res = {
+            "rgb": _compute_branch_metrics(m_rgb, sum_cls_rgb / n_cls_rgb),
+        }
+        if n_cls_th > 0:
+            cls_res["fused"] = _compute_branch_metrics(m_fused, sum_cls_fus / n_cls_th)
+            cls_res["thermal"] = _compute_branch_metrics(m_th, sum_cls_th / n_cls_th)
+
+    det_res = None
+    if n_det > 0:
+        det_res = det_eval.compute()
+        det_res.update(
+            {
+                "loss": sum_det / n_det,
+                "loss_obj": sum_obj / n_det,
+                "loss_ciou": sum_ciou / n_det,
+                "loss_l1": sum_l1 / n_det,
+            }
+        )
+
+    cls_loss_val = cls_res["fused"]["loss"] if (cls_res and "fused" in cls_res) else 0.0
+    det_loss_val = det_res["loss"] if det_res else 0.0
+
+    return {
+        "cls": cls_res,
+        "det": det_res,
+        "total_loss": cls_loss_val + w_det * det_loss_val,
+    }
+
+
+def _save_multitask_plots(history, save_dir):
+    epochs = range(1, len(history["train_cls"]) + 1)
+    fig, axes = plt.subplots(1, 3, figsize=(16, 4.8))
+
+    axes[0].plot(epochs, history["train_cls"], label="Train Cls (Fused)", linewidth=2)
+    axes[0].plot(
+        epochs, history["val_cls"], label="Val Cls (Fused)", linestyle="--", linewidth=2
+    )
+    axes[0].set_title("Classification Loss", fontweight="bold")
+    axes[0].set_xlabel("Epoca")
+    axes[0].set_ylabel("BCE Loss")
+    axes[0].legend()
+    axes[0].grid(True, linestyle=":", alpha=0.6)
+
+    axes[1].plot(epochs, history["train_det"], label="Train Det Loss", linewidth=2)
+    axes[1].plot(
+        epochs, history["val_det"], label="Val Det Loss", linestyle="--", linewidth=2
+    )
+    axes[1].set_title("Detection Loss", fontweight="bold")
+    axes[1].set_xlabel("Epoca")
+    axes[1].set_ylabel("Obj + CIoU + L1")
+    axes[1].legend()
+    axes[1].grid(True, linestyle=":", alpha=0.6)
+
+    axes[2].plot(epochs, history["val_ap50"], label="Val AP@0.50", linewidth=2)
+    axes[2].plot(
+        epochs, history["val_ap25"], label="Val AP@0.25", linestyle="--", linewidth=2
+    )
+    axes[2].set_title("Validation Detection AP", fontweight="bold")
+    axes[2].set_xlabel("Epoca")
+    axes[2].set_ylabel("AP")
+    axes[2].set_ylim(0.0, 1.0)
+    axes[2].legend()
+    axes[2].grid(True, linestyle=":", alpha=0.6)
+
+    plt.tight_layout()
+    plot_path = os.path.join(save_dir, "loss_plot.png")
+    plt.savefig(plot_path, dpi=200)
+    plt.close()
+    logging.info(f"Grafico training multi-task salvato in: {plot_path}")
+
+
+def _format_duration(seconds):
+    total_s = int(round(seconds))
+    mins, secs = divmod(total_s, 60)
+    if mins >= 60:
+        hours, mins = divmod(mins, 60)
+        return f"{hours}h{mins:02d}m{secs:02d}s"
+    if mins > 0:
+        return f"{mins}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def train_multitask(
+    model,
+    train_loader,
+    val_loader,
+    cls_loss_fn,
+    val_cls_loss_fn,
+    optimizer,
+    num_epochs,
+    device,
+    scheduler=None,
+    patience=5,
+    save_dir="checkpoints_multitask",
+):
+    os.makedirs(save_dir, exist_ok=True)
+    device_type = "cuda" if "cuda" in str(device) else "cpu"
+    scaler = torch.amp.GradScaler(device_type)
+
+    history = {
+        "train_cls": [],
+        "val_cls": [],
+        "train_det": [],
+        "val_det": [],
+        "val_ap50": [],
+        "val_ap25": [],
+        "best_epoch": None,
+        "best_det_epoch": None,
+    }
+    best_val_cls_loss = float("inf")
+    best_val_det_loss = float("inf")
+    best_val_ap50 = -1.0
+    epochs_no_improve = 0
+    best_model_path = os.path.join(save_dir, "best_model.pth")
+    best_det_path = os.path.join(save_dir, "best_det_model.pth")
+
+    logging.info(
+        f"Avvio training MULTI-TASK su {device} | Epochs: {num_epochs} | Patience: {patience}"
+    )
+    logging.info("-" * 86)
+
+    for epoch in range(1, num_epochs + 1):
+        t0 = time.monotonic()
+        tr = train_multitask_epoch(
+            model, train_loader, cls_loss_fn, optimizer, scaler, device, epoch=epoch
+        )
+        val = eval_multitask(
+            model, val_loader, val_cls_loss_fn, device, desc="[Validation MT]"
+        )
+
+        val_cls = val["cls"]["fused"]
+        val_det = val["det"]
+        val_tot_loss = val["total_loss"]
+
+        history["train_cls"].append(tr["loss_cls_fused"])
+        history["val_cls"].append(val_cls["loss"])
+        history["train_det"].append(tr["loss_det"])
+        history["val_det"].append(val_det["loss"])
+        history["val_ap50"].append(val_det["ap50"])
+        history["val_ap25"].append(val_det["ap25"])
+
+        lr_base = optimizer.param_groups[0]["lr"]
+        lr_det = (
+            optimizer.param_groups[1]["lr"]
+            if len(optimizer.param_groups) > 1
+            else lr_base
+        )
+        lr_str = (
+            f"{lr_base:.2e} / {lr_det:.2e}"
+            if len(optimizer.param_groups) > 1
+            else f"{lr_base:.2e}"
+        )
+
+        if scheduler is not None:
+            scheduler.step(val_det["loss"])
+
+        badges = []
+        improved = False
+
+        if val_cls["loss"] < best_val_cls_loss:
+            best_val_cls_loss = val_cls["loss"]
+            history["best_epoch"] = epoch
+            torch.save(model.state_dict(), best_model_path)
+            badges.append("[*BEST CLS]")
+            improved = True
+
+        if val_det["ap50"] > best_val_ap50:
+            best_val_ap50 = val_det["ap50"]
+            history["best_det_epoch"] = epoch
+            torch.save(model.state_dict(), best_det_path)
+            badges.append("[*BEST DET]")
+            improved = True
+
+        if val_det["loss"] < best_val_det_loss - 1e-4:
+            best_val_det_loss = val_det["loss"]
+            improved = True
+
+        if improved:
+            epochs_no_improve = 0
+        else:
+            epochs_no_improve += 1
+            badges.append(f"no improv {epochs_no_improve}/{patience}")
+
+        dur_str = _format_duration(time.monotonic() - t0)
+        bf1 = val_det["best_f1"]
+        status_str = " ".join(badges) if badges else "det loss improved"
+
+        logging.info(
+            f"Ep [{epoch:02d}/{num_epochs:02d}] ({dur_str}) | LR: {lr_str} | "
+            f"Val Tot: {val_tot_loss:.4f} | {status_str}"
+        )
+        logging.info(
+            f"  CLS | Train: {tr['loss_cls_fused']:.4f} | Val: {val_cls['loss']:.4f} | "
+            f"BalAcc: {val_cls['bal_acc'] * 100:5.1f}% | FN: {val_cls['fn']:3d} | FP: {val_cls['fp']:3d}"
+        )
+        logging.info(
+            f"  DET | Train: {tr['loss_det']:.4f} "
+            f"(obj {tr['loss_det_obj']:.3f}, ciou {tr['loss_det_ciou']:.3f}, l1 {tr['loss_det_l1']:.3f})"
+        )
+        logging.info(
+            f"      | Val:   {val_det['loss']:.4f} | AP50: {val_det['ap50']:.3f} | "
+            f"AP25: {val_det['ap25']:.3f} | F1: {bf1['f1']:.3f}@{bf1['conf']:.2f} | "
+            f"mIoU: {val_det['mean_iou']:.3f}"
+        )
+
+        if epochs_no_improve >= patience:
+            logging.info(
+                f"[Early Stopping] Stop all'epoca {epoch} "
+                f"(best_cls=Ep {history['best_epoch']}, best_det=Ep {history['best_det_epoch']})."
+            )
+            break
+
+    _save_multitask_plots(history, save_dir)
+    return model, history
+
+
+def save_detection_samples(
+    model, dataset, save_path, device, num_samples=8, score_thresh=0.30
+):
+    """Salva una griglia di esempi test (RGB | Termico) con bbox GT (verde) e predette (rosso)."""
+    model.eval()
+    n_tot = len(dataset)
+    if n_tot == 0:
+        return
+
+    # Sceglie indici uniformemente distribuiti tra i frame con almeno 1 GT + qualche smoke-only
+    pos_idxs = [i for i in range(n_tot) if dataset.data.iloc[i]["label"] == 1.0]
+    neg_idxs = [i for i in range(n_tot) if dataset.data.iloc[i]["label"] == 0.0]
+
+    chosen = []
+    if pos_idxs:
+        n_pos = min(max(1, num_samples - 2), len(pos_idxs))
+        step = max(1, len(pos_idxs) // n_pos)
+        chosen.extend(pos_idxs[::step][:n_pos])
+    if neg_idxs and len(chosen) < num_samples:
+        n_neg = min(num_samples - len(chosen), len(neg_idxs))
+        step = max(1, len(neg_idxs) // n_neg)
+        chosen.extend(neg_idxs[::step][:n_neg])
+
+    mean_rgb = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
+    std_rgb = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+
+    rows = len(chosen)
+    fig, axes = plt.subplots(rows, 2, figsize=(8, 3.2 * rows))
+    if rows == 1:
+        axes = [axes]
+
+    res = dataset.resolution
+    with torch.no_grad():
+        for r_idx, ds_idx in enumerate(chosen):
+            rgbt, _, _, _, _, gt_boxes = dataset[ds_idx]
+            out = model(rgbt.unsqueeze(0).to(device))
+            pred_boxes, pred_scores = decode_predictions(
+                out["det"], score_thresh=score_thresh, nms_iou=0.50
+            )[0]
+            clf_prob = torch.sigmoid(out["fused"]).item()
+
+            rgb_vis = (rgbt[:3] * std_rgb + mean_rgb).clamp(0.0, 1.0).permute(1, 2, 0).numpy()
+            th_vis = (rgbt[3] * 0.5 + 0.5).clamp(0.0, 1.0).numpy()
+
+            pred_boxes_np = (pred_boxes.cpu() * res).numpy()
+            pred_scores_np = pred_scores.cpu().numpy()
+            gt_boxes_np = (gt_boxes * res).numpy()
+
+            for c_idx, (img_arr, cmap, title_prefix) in enumerate(
+                [(rgb_vis, None, "RGB"), (th_vis, "inferno", "Thermal")]
+            ):
+                ax = axes[r_idx][c_idx]
+                ax.imshow(img_arr, cmap=cmap)
+                for x1, y1, x2, y2 in gt_boxes_np:
+                    rect = patches.Rectangle(
+                        (x1, y1), x2 - x1, y2 - y1, linewidth=1.6, edgecolor="lime", facecolor="none"
+                    )
+                    ax.add_patch(rect)
+                for (x1, y1, x2, y2), sc in zip(pred_boxes_np, pred_scores_np):
+                    rect = patches.Rectangle(
+                        (x1, y1), x2 - x1, y2 - y1, linewidth=1.4, edgecolor="red", linestyle="--", facecolor="none"
+                    )
+                    ax.add_patch(rect)
+                    ax.text(
+                        x1,
+                        max(2, y1 - 3),
+                        f"{sc:.2f}",
+                        color="red",
+                        fontsize=7,
+                        bbox=dict(facecolor="black", alpha=0.5, pad=0.5, edgecolor="none"),
+                    )
+                fname = os.path.basename(dataset.data.iloc[ds_idx]["rgb_path"])
+                ax.set_title(
+                    f"{title_prefix} | {fname} | p_cls={clf_prob:.2f} | GT={len(gt_boxes_np)} Pred={len(pred_boxes_np)}",
+                    fontsize=8,
+                )
+                ax.axis("off")
+
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=180)
+    plt.close()
+    logging.info(f"Esempi visuali detection salvati in: {save_path}")

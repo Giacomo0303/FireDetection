@@ -1,0 +1,56 @@
+2026-11-11 12:18:52 | Inizializzazione SingleClassifierModel (resnet18, fusion_mode=max_norm) con pesi loss: Fused=1.0, RGB=1.0, TH=1.0
+2026-11-11 12:18:53 | Loading pretrained weights from Hugging Face hub (timm/resnet18.a1_in1k)
+2026-11-11 12:18:53 | HTTP Request: HEAD https://huggingface.co/timm/resnet18.a1_in1k/resolve/main/model.safetensors "HTTP/1.1 302 Found"
+2026-11-11 12:18:53 | Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+2026-11-11 12:18:53 | [timm/resnet18.a1_in1k] Safe alternative available for 'pytorch_model.bin' (as 'model.safetensors'). Loading weights using safetensors.
+2026-11-11 12:18:53 | Loading pretrained weights from Hugging Face hub (timm/resnet18.a1_in1k)
+2026-11-11 12:18:53 | HTTP Request: HEAD https://huggingface.co/timm/resnet18.a1_in1k/resolve/main/model.safetensors "HTTP/1.1 302 Found"
+2026-11-11 12:18:53 | [timm/resnet18.a1_in1k] Safe alternative available for 'pytorch_model.bin' (as 'model.safetensors'). Loading weights using safetensors.
+2026-11-11 12:18:53 | Converted input conv conv1 pretrained weights from 3 to 1 channel(s)
+2026-11-11 12:18:53 | Avvio addestramento su cuda per 20 epoche (Patience Early Stopping: 5)...
+2026-11-11 12:18:53 | --------------------------------------------------------------------------------
+2026-11-11 12:19:56 | Epoca [01/20] | LR: 1.00e-05 | Train Loss [Tot: 1.8963 | Fus: 0.6213 | RGB: 0.6300 | TH: 0.6451] | Val Fus Loss: 0.6079 - Acc: 0.630 - BalAcc: 0.716 (RGB: 0.655 | TH: 0.788) - F1: 0.644 - Rec: 0.487 (FN: 181)
+2026-11-11 12:19:56 |   --> Checkpoint salvato con Val Loss: 0.6079
+2026-11-11 12:20:59 | Epoca [02/20] | LR: 1.00e-05 | Train Loss [Tot: 1.6140 | Fus: 0.5136 | RGB: 0.5371 | TH: 0.5633] | Val Fus Loss: 0.5256 - Acc: 0.741 - BalAcc: 0.803 (RGB: 0.708 | TH: 0.861) - F1: 0.772 - Rec: 0.637 (FN: 128)
+2026-11-11 12:20:59 |   --> Checkpoint salvato con Val Loss: 0.5256
+2026-11-11 12:22:02 | Epoca [03/20] | LR: 1.00e-05 | Train Loss [Tot: 1.3962 | Fus: 0.4272 | RGB: 0.4668 | TH: 0.5023] | Val Fus Loss: 0.4755 - Acc: 0.800 - BalAcc: 0.844 (RGB: 0.748 | TH: 0.878) - F1: 0.833 - Rec: 0.725 (FN: 97)
+2026-11-11 12:22:02 |   --> Checkpoint salvato con Val Loss: 0.4755
+2026-11-11 12:23:04 | Epoca [04/20] | LR: 1.00e-05 | Train Loss [Tot: 1.2363 | Fus: 0.3705 | RGB: 0.4121 | TH: 0.4537] | Val Fus Loss: 0.4287 - Acc: 0.831 - BalAcc: 0.870 (RGB: 0.767 | TH: 0.895) - F1: 0.861 - Rec: 0.765 (FN: 83)
+2026-11-11 12:23:04 |   --> Checkpoint salvato con Val Loss: 0.4287
+2026-11-11 12:24:09 | Epoca [05/20] | LR: 1.00e-05 | Train Loss [Tot: 1.0921 | Fus: 0.3177 | RGB: 0.3663 | TH: 0.4081] | Val Fus Loss: 0.3965 - Acc: 0.850 - BalAcc: 0.886 (RGB: 0.786 | TH: 0.911) - F1: 0.879 - Rec: 0.790 (FN: 74)
+2026-11-11 12:24:10 |   --> Checkpoint salvato con Val Loss: 0.3965
+2026-11-11 12:25:12 | Epoca [06/20] | LR: 1.00e-05 | Train Loss [Tot: 1.0050 | Fus: 0.2895 | RGB: 0.3318 | TH: 0.3837] | Val Fus Loss: 0.3764 - Acc: 0.856 - BalAcc: 0.892 (RGB: 0.795 | TH: 0.907) - F1: 0.884 - Rec: 0.796 (FN: 72)
+2026-11-11 12:25:12 |   --> Checkpoint salvato con Val Loss: 0.3764
+2026-11-11 12:26:15 | Epoca [07/20] | LR: 1.00e-05 | Train Loss [Tot: 0.8853 | Fus: 0.2493 | RGB: 0.2936 | TH: 0.3423] | Val Fus Loss: 0.3645 - Acc: 0.870 - BalAcc: 0.903 (RGB: 0.796 | TH: 0.919) - F1: 0.895 - Rec: 0.813 (FN: 66)
+2026-11-11 12:26:15 |   --> Checkpoint salvato con Val Loss: 0.3645
+2026-11-11 12:27:20 | Epoca [08/20] | LR: 1.00e-05 | Train Loss [Tot: 0.8269 | Fus: 0.2233 | RGB: 0.2683 | TH: 0.3353] | Val Fus Loss: 0.3310 - Acc: 0.885 - BalAcc: 0.916 (RGB: 0.805 | TH: 0.918) - F1: 0.909 - Rec: 0.833 (FN: 59)
+2026-11-11 12:27:20 |   --> Checkpoint salvato con Val Loss: 0.3310
+2026-11-11 12:28:25 | Epoca [09/20] | LR: 1.00e-05 | Train Loss [Tot: 0.7390 | Fus: 0.1968 | RGB: 0.2401 | TH: 0.3021] | Val Fus Loss: 0.3473 - Acc: 0.858 - BalAcc: 0.897 (RGB: 0.806 | TH: 0.926) - F1: 0.885 - Rec: 0.793 (FN: 73)
+2026-11-11 12:28:25 |   --> Nessun miglioramento sulla Val Loss per 1/5 epoche.
+2026-11-11 12:29:28 | Epoca [10/20] | LR: 1.00e-05 | Train Loss [Tot: 0.6862 | Fus: 0.1790 | RGB: 0.2204 | TH: 0.2868] | Val Fus Loss: 0.3142 - Acc: 0.881 - BalAcc: 0.914 (RGB: 0.820 | TH: 0.929) - F1: 0.905 - Rec: 0.827 (FN: 61)
+2026-11-11 12:29:28 |   --> Checkpoint salvato con Val Loss: 0.3142
+2026-11-11 12:30:32 | Epoca [11/20] | LR: 1.00e-05 | Train Loss [Tot: 0.6370 | Fus: 0.1634 | RGB: 0.2040 | TH: 0.2697] | Val Fus Loss: 0.3367 - Acc: 0.852 - BalAcc: 0.892 (RGB: 0.813 | TH: 0.925) - F1: 0.879 - Rec: 0.785 (FN: 76)
+2026-11-11 12:30:32 |   --> Nessun miglioramento sulla Val Loss per 1/5 epoche.
+2026-11-11 12:31:36 | Epoca [12/20] | LR: 1.00e-05 | Train Loss [Tot: 0.5946 | Fus: 0.1488 | RGB: 0.1885 | TH: 0.2573] | Val Fus Loss: 0.2768 - Acc: 0.905 - BalAcc: 0.931 (RGB: 0.830 | TH: 0.932) - F1: 0.925 - Rec: 0.861 (FN: 49)
+2026-11-11 12:31:36 |   --> Checkpoint salvato con Val Loss: 0.2768
+2026-11-11 12:32:40 | Epoca [13/20] | LR: 1.00e-05 | Train Loss [Tot: 0.5397 | Fus: 0.1312 | RGB: 0.1718 | TH: 0.2367] | Val Fus Loss: 0.2742 - Acc: 0.897 - BalAcc: 0.925 (RGB: 0.834 | TH: 0.928) - F1: 0.919 - Rec: 0.850 (FN: 53)
+2026-11-11 12:32:40 |   --> Checkpoint salvato con Val Loss: 0.2742
+2026-11-11 12:33:45 | Epoca [14/20] | LR: 1.00e-05 | Train Loss [Tot: 0.5113 | Fus: 0.1238 | RGB: 0.1613 | TH: 0.2263] | Val Fus Loss: 0.2742 - Acc: 0.905 - BalAcc: 0.931 (RGB: 0.833 | TH: 0.945) - F1: 0.925 - Rec: 0.861 (FN: 49)
+2026-11-11 12:33:45 |   --> Checkpoint salvato con Val Loss: 0.2742
+2026-11-11 12:34:48 | Epoca [15/20] | LR: 1.00e-05 | Train Loss [Tot: 0.4808 | Fus: 0.1124 | RGB: 0.1503 | TH: 0.2182] | Val Fus Loss: 0.2744 - Acc: 0.870 - BalAcc: 0.905 (RGB: 0.830 | TH: 0.938) - F1: 0.895 - Rec: 0.810 (FN: 67)
+2026-11-11 12:34:48 |   --> Nessun miglioramento sulla Val Loss per 1/5 epoche.
+2026-11-11 12:35:52 | Epoca [16/20] | LR: 1.00e-05 | Train Loss [Tot: 0.4569 | Fus: 0.1087 | RGB: 0.1413 | TH: 0.2069] | Val Fus Loss: 0.2940 - Acc: 0.856 - BalAcc: 0.895 (RGB: 0.826 | TH: 0.945) - F1: 0.883 - Rec: 0.790 (FN: 74)
+2026-11-11 12:35:52 |   --> Nessun miglioramento sulla Val Loss per 2/5 epoche.
+2026-11-11 12:36:57 | Epoca [17/20] | LR: 1.00e-05 | Train Loss [Tot: 0.4329 | Fus: 0.0987 | RGB: 0.1371 | TH: 0.1971] | Val Fus Loss: 0.2668 - Acc: 0.868 - BalAcc: 0.904 (RGB: 0.840 | TH: 0.942) - F1: 0.893 - Rec: 0.807 (FN: 68)
+2026-11-11 12:36:57 |   --> Checkpoint salvato con Val Loss: 0.2668
+2026-11-11 12:38:00 | Epoca [18/20] | LR: 1.00e-05 | Train Loss [Tot: 0.3948 | Fus: 0.0871 | RGB: 0.1250 | TH: 0.1827] | Val Fus Loss: 0.3192 - Acc: 0.815 - BalAcc: 0.865 (RGB: 0.820 | TH: 0.942) - F1: 0.845 - Rec: 0.731 (FN: 95)
+2026-11-11 12:38:00 |   --> Nessun miglioramento sulla Val Loss per 1/5 epoche.
+2026-11-11 12:39:04 | Epoca [19/20] | LR: 1.00e-05 | Train Loss [Tot: 0.3684 | Fus: 0.0788 | RGB: 0.1177 | TH: 0.1719] | Val Fus Loss: 0.2692 - Acc: 0.858 - BalAcc: 0.897 (RGB: 0.836 | TH: 0.945) - F1: 0.885 - Rec: 0.793 (FN: 73)
+2026-11-11 12:39:04 |   --> Nessun miglioramento sulla Val Loss per 2/5 epoche.
+2026-11-11 12:40:08 | Epoca [20/20] | LR: 1.00e-05 | Train Loss [Tot: 0.3404 | Fus: 0.0726 | RGB: 0.1034 | TH: 0.1644] | Val Fus Loss: 0.2242 - Acc: 0.905 - BalAcc: 0.931 (RGB: 0.851 | TH: 0.945) - F1: 0.925 - Rec: 0.861 (FN: 49)
+2026-11-11 12:40:08 |   --> Checkpoint salvato con Val Loss: 0.2242
+2026-11-11 12:40:08 | Grafico delle loss salvato in: checkpoints/loss_plot.png
+2026-11-11 12:40:11 | --------------------------------------------------------------------------------
+2026-11-11 12:40:11 | [Test Set Finale - FUSED (RGBT)] Loss: 0.1215 | Acc: 0.9810 | BalAcc: 0.9712 | F1: 0.9887 | Prec: 0.9919 | Recall: 0.9855 | FN: 9 | FP: 5 (TP: 613, TN: 111)
+2026-11-11 12:40:11 | [Test Set Finale - SOLO RGB    ] Loss: 0.3045 | Acc: 0.8970 | BalAcc: 0.9284 | F1: 0.9353 | Prec: 0.9946 | Recall: 0.8826 | FN: 73 | FP: 3 (TP: 549, TN: 113)
+2026-11-11 12:40:11 | [Test Set Finale - SOLO TERMICO] Loss: 0.2314 | Acc: 0.9512 | BalAcc: 0.8904 | F1: 0.9713 | Prec: 0.9636 | Recall: 0.9791 | FN: 13 | FP: 23 (TP: 609, TN: 93)
