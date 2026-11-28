@@ -7,6 +7,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 import torch
+import torch.nn.functional as F
 from tqdm import tqdm
 from torchmetrics.classification import (
     BinaryAccuracy,
@@ -363,7 +364,47 @@ def _det_branch_weights():
     return (
         getattr(cfg, "DET_BRANCH_W_FUSED", 1.0),
         getattr(cfg, "DET_BRANCH_W_RGB", 0.5),
-        getattr(cfg, "DET_BRANCH_W_TH", 0.3),
+        getattr(cfg, "DET_BRANCH_W_TH", 0.5),
+    )
+
+
+def _linear_warmup_weight(epoch, max_w, start, end):
+    """Restituisce il peso scalato linearmente tra le epoche `start` ed `end`."""
+    if max_w <= 0.0:
+        return 0.0
+    if epoch <= start:
+        return 0.0
+    if end <= start or epoch >= end:
+        return max_w
+    return max_w * float(epoch - start) / float(end - start)
+
+
+def _det_kd_weight(epoch):
+    """Peso corrente della feature self-distillation con warmup lineare."""
+    return _linear_warmup_weight(
+        epoch,
+        float(getattr(cfg, "DET_KD_WEIGHT", 0.0)),
+        int(getattr(cfg, "DET_KD_WARMUP_START", 5)),
+        int(getattr(cfg, "DET_KD_WARMUP_END", 15)),
+    )
+
+
+def _det_obj_kd_weight(epoch):
+    """Peso corrente della output self-distillation sul solo canale objectness."""
+    return _linear_warmup_weight(
+        epoch,
+        float(getattr(cfg, "DET_OBJ_KD_WEIGHT", 0.0)),
+        int(getattr(cfg, "DET_OBJ_KD_WARMUP_START", 10)),
+        int(getattr(cfg, "DET_OBJ_KD_WARMUP_END", 20)),
+    )
+
+
+def _obj_kd_bce_loss(student_logits, teacher_probs, active_mask):
+    """BCE soft-target sui soli pixel attivi dell'objectness."""
+    if not active_mask.any():
+        return student_logits.sum() * 0.0
+    return F.binary_cross_entropy_with_logits(
+        student_logits[active_mask], teacher_probs[active_mask], reduction="mean"
     )
 
 
@@ -376,6 +417,11 @@ def train_multitask_epoch(
     w_th = getattr(cfg, "LOSS_WEIGHT_TH", 1.0)
     w_det, w_obj, w_ciou, w_l1, f_alpha, f_gamma, f_beta = _det_loss_weights()
     w_det_fus, w_det_rgb, w_det_th = _det_branch_weights()
+    kd_w = _det_kd_weight(epoch)
+    kd_enabled = float(getattr(cfg, "DET_KD_WEIGHT", 0.0)) > 0.0
+    okd_w = _det_obj_kd_weight(epoch)
+    okd_enabled = float(getattr(cfg, "DET_OBJ_KD_WEIGHT", 0.0)) > 0.0
+    okd_thresh = float(getattr(cfg, "DET_OBJ_KD_THRESH", 0.05))
     smoothing = getattr(cfg, "LABEL_SMOOTHING", 0.0)
     grad_clip = getattr(cfg, "GRAD_CLIP_NORM", 10.0)
 
@@ -387,9 +433,15 @@ def train_multitask_epoch(
     sum_obj = 0.0
     sum_ciou = 0.0
     sum_l1 = 0.0
+    sum_kd_rgb = 0.0
+    sum_kd_th = 0.0
+    sum_okd_rgb = 0.0
+    sum_okd_th = 0.0
     n_cls_batches = 0
     n_cls_th_batches = 0
     n_det_batches = 0
+    n_kd_batches = 0
+    n_okd_batches = 0
 
     device_type = "cuda" if "cuda" in str(device) else "cpu"
     pbar = tqdm(train_loader, desc=f"Epoca {epoch:02d} [Train MT]", leave=False)
@@ -432,6 +484,7 @@ def train_multitask_epoch(
             focal_gamma=f_gamma,
             focal_beta=f_beta,
             ignore_boxes_list=ignore_boxes_list,
+            return_obj_target=(kd_enabled or okd_enabled),
         )
         l_det_rgb, det_parts_rgb = compute_detection_loss(
             output["det_rgb"],
@@ -458,19 +511,80 @@ def train_multitask_epoch(
             ignore_boxes_list=ignore_boxes_list,
         )
 
-        det_w_sum = (
-            (w_det_fus if mask_det_fused.any() else 0.0)
-            + (w_det_rgb if mask_det_rgb.any() else 0.0)
-            + (w_det_th if mask_det_th.any() else 0.0)
+        fg_w = det_parts_fus.pop("obj_target", None)
+        ign_mask = det_parts_fus.pop("ignore_mask", None)
+
+        l_kd_rgb = None
+        l_kd_th = None
+        if kd_enabled and mask_det_fused.any():
+            feat_rgb = output.get("feat_det_rgb")
+            feat_th = output.get("feat_det_th")
+            feat_fus = output.get("feat_det_fused")
+            feat_idx = output.get("feat_kd_idx")
+            if feat_fus is not None and fg_w is not None:
+                sub_mask = mask_det_fused if feat_idx is None else has_bbox[feat_idx]
+                w_sum = fg_w.sum()
+                if sub_mask.any() and w_sum.item() > 1e-6:
+                    f_fus_t = feat_fus[sub_mask].float().detach()
+                    f_rgb_s = feat_rgb[sub_mask].float()
+                    f_th_s = feat_th[sub_mask].float()
+                    with torch.set_grad_enabled(kd_w > 0.0):
+                        l_kd_rgb = (
+                            (f_rgb_s - f_fus_t).pow(2).mean(dim=1) * fg_w
+                        ).sum() / w_sum
+                        l_kd_th = (
+                            (f_th_s - f_fus_t).pow(2).mean(dim=1) * fg_w
+                        ).sum() / w_sum
+                    sum_kd_rgb += l_kd_rgb.item()
+                    sum_kd_th += l_kd_th.item()
+                    n_kd_batches += 1
+
+        l_okd_rgb = None
+        l_okd_th = None
+        if okd_enabled and mask_det_fused.any() and fg_w is not None:
+            z_fus = output["det"][mask_det_fused, 0].float().detach()
+            p_fus = torch.sigmoid(z_fus)
+            z_rgb = output["det_rgb"][mask_det_fused, 0].float()
+            z_th = output["det_thermal"][mask_det_fused, 0].float()
+            valid = (
+                (~ign_mask)
+                if ign_mask is not None
+                else torch.ones_like(fg_w, dtype=torch.bool)
+            )
+            base_act = (fg_w > 0.0) | (p_fus > okd_thresh)
+            act_rgb = valid & (base_act | (torch.sigmoid(z_rgb.detach()) > okd_thresh))
+            act_th = valid & (base_act | (torch.sigmoid(z_th.detach()) > okd_thresh))
+            if act_rgb.any() or act_th.any():
+                with torch.set_grad_enabled(okd_w > 0.0):
+                    l_okd_rgb = _obj_kd_bce_loss(z_rgb, p_fus, act_rgb)
+                    l_okd_th = _obj_kd_bce_loss(z_th, p_fus, act_th)
+                sum_okd_rgb += l_okd_rgb.item()
+                sum_okd_th += l_okd_th.item()
+                n_okd_batches += 1
+
+        kd_rgb_term = (
+            (kd_w * l_kd_rgb) if (kd_w > 0.0 and l_kd_rgb is not None) else 0.0
         )
-        if det_w_sum > 0.0:
-            l_det = (
-                w_det_fus * l_det_fus + w_det_rgb * l_det_rgb + w_det_th * l_det_th
-            ) / det_w_sum
-            det_parts = det_parts_fus if mask_det_fused.any() else det_parts_rgb
-        else:
-            l_det = output["det"].sum() * 0.0
+        kd_th_term = (
+            (kd_w * l_kd_th) if (kd_w > 0.0 and l_kd_th is not None) else 0.0
+        )
+        okd_rgb_term = (
+            (okd_w * l_okd_rgb) if (okd_w > 0.0 and l_okd_rgb is not None) else 0.0
+        )
+        okd_th_term = (
+            (okd_w * l_okd_th) if (okd_w > 0.0 and l_okd_th is not None) else 0.0
+        )
+        l_det = (
+            w_det_fus * l_det_fus
+            + w_det_rgb * (l_det_rgb + kd_rgb_term + okd_rgb_term)
+            + w_det_th * (l_det_th + kd_th_term + okd_th_term)
+        )
+        if mask_det_fused.any():
+            det_log_loss = l_det_fus.item()
             det_parts = det_parts_fus
+        else:
+            det_log_loss = l_det_rgb.item()
+            det_parts = det_parts_rgb
 
         loss = l_cls_tot + w_det * l_det
         scaler.scale(loss).backward()
@@ -489,7 +603,7 @@ def train_multitask_epoch(
             sum_cls_th += l_th.item()
             n_cls_th_batches += 1
         if has_bbox.any():
-            sum_det += l_det.item()
+            sum_det += det_log_loss
             sum_obj += det_parts["obj"]
             sum_ciou += det_parts["ciou"]
             sum_l1 += det_parts["l1"]
@@ -498,7 +612,7 @@ def train_multitask_epoch(
         pbar.set_postfix(
             tot=f"{loss.item():.3f}",
             cls=f"{l_fus.item():.3f}",
-            det=f"{l_det.item():.3f}",
+            det=f"{det_log_loss:.3f}",
         )
 
     n_all = max(len(train_loader), 1)
@@ -511,6 +625,12 @@ def train_multitask_epoch(
         "loss_det_obj": sum_obj / max(n_det_batches, 1),
         "loss_det_ciou": sum_ciou / max(n_det_batches, 1),
         "loss_det_l1": sum_l1 / max(n_det_batches, 1),
+        "loss_kd_rgb": sum_kd_rgb / max(n_kd_batches, 1),
+        "loss_kd_th": sum_kd_th / max(n_kd_batches, 1),
+        "kd_weight": kd_w,
+        "loss_okd_rgb": sum_okd_rgb / max(n_okd_batches, 1),
+        "loss_okd_th": sum_okd_th / max(n_okd_batches, 1),
+        "okd_weight": okd_w,
     }
 
 
@@ -722,9 +842,13 @@ def train_multitask(
         tr = train_multitask_epoch(
             model, train_loader, cls_loss_fn, optimizer, scaler, device, epoch=epoch
         )
+        if device_type == "cuda":
+            torch.cuda.empty_cache()
         val = eval_multitask(
             model, val_loader, val_cls_loss_fn, device, desc="[Validation MT]"
         )
+        if device_type == "cuda":
+            torch.cuda.empty_cache()
 
         val_cls = val["cls"]["fused"]
         val_det = val["det"]
@@ -737,17 +861,7 @@ def train_multitask(
         history["val_ap50"].append(val_det["ap50"])
         history["val_ap25"].append(val_det["ap25"])
 
-        lr_base = optimizer.param_groups[0]["lr"]
-        lr_det = (
-            optimizer.param_groups[1]["lr"]
-            if len(optimizer.param_groups) > 1
-            else lr_base
-        )
-        lr_str = (
-            f"{lr_base:.2e} / {lr_det:.2e}"
-            if len(optimizer.param_groups) > 1
-            else f"{lr_base:.2e}"
-        )
+        lr_str = " / ".join(f"{pg['lr']:.2e}" for pg in optimizer.param_groups)
 
         if scheduler is not None:
             scheduler.step(val_det["loss"])
@@ -791,9 +905,19 @@ def train_multitask(
             f"  CLS | Train: {tr['loss_cls_fused']:.4f} | Val: {val_cls['loss']:.4f} | "
             f"BalAcc: {val_cls['bal_acc'] * 100:5.1f}% | FN: {val_cls['fn']:3d} | FP: {val_cls['fp']:3d}"
         )
+        kd_log_str = (
+            f" | kd_r {tr['loss_kd_rgb']:.3f}, kd_t {tr['loss_kd_th']:.3f} @w={tr['kd_weight']:.2f}"
+            if float(getattr(cfg, "DET_KD_WEIGHT", 0.0)) > 0.0
+            else ""
+        )
+        okd_log_str = (
+            f" | okd_r {tr['loss_okd_rgb']:.3f}, okd_t {tr['loss_okd_th']:.3f} @ow={tr['okd_weight']:.2f}"
+            if float(getattr(cfg, "DET_OBJ_KD_WEIGHT", 0.0)) > 0.0
+            else ""
+        )
         logging.info(
             f"  DET | Train: {tr['loss_det']:.4f} "
-            f"(obj {tr['loss_det_obj']:.3f}, ciou {tr['loss_det_ciou']:.3f}, l1 {tr['loss_det_l1']:.3f})"
+            f"(obj {tr['loss_det_obj']:.3f}, ciou {tr['loss_det_ciou']:.3f}, l1 {tr['loss_det_l1']:.3f}){kd_log_str}{okd_log_str}"
         )
         logging.info(
             f"      | Val:   {val_det['loss']:.4f} | AP50: {val_det['ap50']:.3f} | "

@@ -2,6 +2,7 @@ import math
 import timm
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class SingleClassifierModel(nn.Module):
@@ -87,72 +88,103 @@ class SingleClassifierModel(nn.Module):
 
 
 class FeaturePyramidNetwork(nn.Module):
-    def __init__(self, high_res_channels, hidden_dim, out_dim):
+    def __init__(self, high_res_channels, hidden_dim=128, out_dim=128):
         super().__init__()
 
         self.hidden_dim = hidden_dim
         self.out_dim = out_dim
 
-        self.high_res_process = nn.Sequential(
+        self.lat_low = nn.Sequential(
             nn.Conv2d(
-                in_channels=high_res_channels,
-                out_channels=self.hidden_dim,
-                kernel_size=3,
-                stride=2,
-                padding=1,
-            ),
-            nn.BatchNorm2d(num_features=self.hidden_dim),
-            nn.GELU(),
-        )
-
-        self.normal_res_process = nn.Sequential(
-            nn.Conv2d(
-                in_channels=high_res_channels * 2,
-                out_channels=self.hidden_dim,
+                high_res_channels * 4,
+                hidden_dim,
                 kernel_size=3,
                 stride=1,
                 padding=1,
+                bias=False,
             ),
-            nn.BatchNorm2d(num_features=self.hidden_dim),
+            nn.BatchNorm2d(hidden_dim),
             nn.GELU(),
         )
-
-        self.low_res_process = nn.Sequential(
-            nn.Upsample(scale_factor=2, mode="bilinear"),
+        self.lat_mid = nn.Sequential(
             nn.Conv2d(
-                in_channels=high_res_channels * 4,
-                out_channels=self.hidden_dim,
+                high_res_channels * 2,
+                hidden_dim,
                 kernel_size=3,
                 stride=1,
                 padding=1,
+                bias=False,
             ),
-            nn.BatchNorm2d(num_features=self.hidden_dim),
+            nn.BatchNorm2d(hidden_dim),
+            nn.GELU(),
+        )
+        self.lat_high = nn.Sequential(
+            nn.Conv2d(
+                high_res_channels,
+                hidden_dim,
+                kernel_size=3,
+                stride=1,
+                padding=1,
+                bias=False,
+            ),
+            nn.BatchNorm2d(hidden_dim),
             nn.GELU(),
         )
 
-        self.res_mix = nn.Sequential(
-            nn.BatchNorm2d(self.hidden_dim),
+        self.smooth_mid = nn.Sequential(
             nn.Conv2d(
-                in_channels=self.hidden_dim,
-                out_channels=out_dim,
-                kernel_size=1,
-                stride=1,
-                padding=0,
+                hidden_dim, hidden_dim, kernel_size=3, stride=1, padding=1, bias=False
             ),
-            nn.BatchNorm2d(self.out_dim),
+            nn.BatchNorm2d(hidden_dim),
+            nn.GELU(),
+        )
+        self.smooth_high = nn.Sequential(
+            nn.Conv2d(
+                hidden_dim, out_dim, kernel_size=3, stride=1, padding=1, bias=False
+            ),
+            nn.BatchNorm2d(out_dim),
             nn.GELU(),
         )
 
     def forward(self, x):
         x_high_res, x_normal_res, x_low_res = x
 
-        x = (
-            self.high_res_process(x_high_res)
-            + self.normal_res_process(x_normal_res)
-            + self.low_res_process(x_low_res)
+        p4 = self.lat_low(x_low_res)
+        p3 = self.smooth_mid(
+            self.lat_mid(x_normal_res)
+            + F.interpolate(
+                p4, size=x_normal_res.shape[-2:], mode="bilinear", align_corners=False
+            )
         )
+        p2 = self.smooth_high(
+            self.lat_high(x_high_res)
+            + F.interpolate(
+                p3, size=x_high_res.shape[-2:], mode="bilinear", align_corners=False
+            )
+        )
+        return p2
 
-        return self.res_mix(x)
+
+class BranchNormDetHead(nn.Module):
+    """Testa di detection a 2 blocchi con convoluzioni condivise e BatchNorm2d separata per ramo."""
+
+    def __init__(self, in_ch, out_ch, branches=("fused", "rgb", "thermal")):
+        super().__init__()
+        self.conv1 = nn.Conv2d(
+            in_ch, in_ch, kernel_size=3, stride=1, padding=1, bias=False
+        )
+        self.bns1 = nn.ModuleDict({b: nn.BatchNorm2d(in_ch) for b in branches})
+        self.conv2 = nn.Conv2d(
+            in_ch, in_ch, kernel_size=3, stride=1, padding=1, bias=False
+        )
+        self.bns2 = nn.ModuleDict({b: nn.BatchNorm2d(in_ch) for b in branches})
+        self.act = nn.GELU()
+        self.conv_out = nn.Conv2d(in_ch, out_ch, kernel_size=1, stride=1, padding=0)
+
+    def forward(self, x, branch):
+        x = self.act(self.bns1[branch](self.conv1(x)))
+        x = self.act(self.bns2[branch](self.conv2(x)))
+        return self.conv_out(x)
 
 
 class MultiTaskModel(nn.Module):
@@ -182,55 +214,50 @@ class MultiTaskModel(nn.Module):
             self.det_layers[0]
         ]["num_chs"]
 
+        det_dim = 128
         self.rgb_module = FeaturePyramidNetwork(
-            high_res_channels=det_high_res_channels, hidden_dim=128, out_dim=64
+            high_res_channels=det_high_res_channels, hidden_dim=det_dim, out_dim=det_dim
         )
 
         self.thermal_module = FeaturePyramidNetwork(
-            high_res_channels=det_high_res_channels, hidden_dim=128, out_dim=64
+            high_res_channels=det_high_res_channels, hidden_dim=det_dim, out_dim=det_dim
         )
 
         self.fusion_module = nn.Sequential(
             nn.Conv2d(
-                in_channels=128,
-                out_channels=64,
+                in_channels=det_dim * 2,
+                out_channels=det_dim,
                 kernel_size=3,
                 stride=1,
                 padding=1,
+                bias=False,
             ),
-            nn.BatchNorm2d(64),
+            nn.BatchNorm2d(det_dim),
             nn.GELU(),
             nn.Conv2d(
-                in_channels=64,
-                out_channels=64,
+                in_channels=det_dim,
+                out_channels=det_dim,
                 kernel_size=3,
                 stride=1,
                 padding=1,
+                bias=False,
             ),
-            nn.BatchNorm2d(64),
+            nn.BatchNorm2d(det_dim),
             nn.GELU(),
         )
 
-        self.obj_head = nn.Sequential(
-            nn.Conv2d(64, 64, kernel_size=3, stride=1, padding=1),
-            nn.BatchNorm2d(64),
-            nn.GELU(),
-            nn.Conv2d(64, 1, kernel_size=1, stride=1, padding=0),
-        )
-        self.reg_head = nn.Sequential(
-            nn.Conv2d(64, 64, kernel_size=3, stride=1, padding=1),
-            nn.BatchNorm2d(64),
-            nn.GELU(),
-            nn.Conv2d(64, 4, kernel_size=1, stride=1, padding=0),
-        )
-        # Inizializza objectness al prior sparso (-3.5 -> p≈0.029) e regressione
-        # a ln(1.5) celle per partire subito sulla scala mediana di RGBT-3M (3x3 celle).
+        self.obj_head = BranchNormDetHead(det_dim, 1)
+        self.reg_head = BranchNormDetHead(det_dim, 4)
+        # Inizializza objectness al prior sparso su griglia 160x160 (-4.5 -> p≈0.011)
+        # e regressione a ln(3.0) celle (~24x24 px a stride 4).
         with torch.no_grad():
-            self.obj_head[-1].bias.fill_(-3.5)
-            self.reg_head[-1].bias.fill_(math.log(1.5))
+            self.obj_head.conv_out.bias.fill_(-4.5)
+            self.reg_head.conv_out.bias.fill_(math.log(3.0))
 
-    def _apply_det_head(self, feat_map):
-        return torch.cat([self.obj_head(feat_map), self.reg_head(feat_map)], dim=1)
+    def _apply_det_head(self, feat_map, branch):
+        return torch.cat(
+            [self.obj_head(feat_map, branch), self.reg_head(feat_map, branch)], dim=1
+        )
 
     def _classify_fused(self, rgb_features, thermal_features):
         if self.fusion_mode == "sum_norm":
@@ -262,7 +289,7 @@ class MultiTaskModel(nn.Module):
             x_rgb, indices=self.det_layers
         )
         rgb_det = self.rgb_module(rgb_det)
-        det_rgb = self._apply_det_head(rgb_det)
+        det_rgb = self._apply_det_head(rgb_det, "rgb")
 
         rgb_out = self.single_cls_model.rgb_backbone.global_pool(rgb_out)
         rgb_features = self.single_cls_model.rgb_norm(rgb_out)  # [b, feat_dim]
@@ -278,15 +305,20 @@ class MultiTaskModel(nn.Module):
                 )
             )
             th_det = self.thermal_module(th_det)
-            det_thermal = self._apply_det_head(th_det)
+            det_thermal = self._apply_det_head(th_det, "thermal")
             det_fused_map = self.fusion_module(torch.cat([rgb_det, th_det], dim=1))
-            det_out = self._apply_det_head(det_fused_map)
+            det_out = self._apply_det_head(det_fused_map, "fused")
 
             th_out = self.single_cls_model.thermal_backbone.global_pool(th_out)
             thermal_features = self.single_cls_model.thermal_norm(th_out)
             thermal_logits, fused_logits = self._classify_fused(
                 rgb_features, thermal_features
             )
+
+            feat_det_rgb = rgb_det
+            feat_det_th = th_det
+            feat_det_fused = det_fused_map
+            feat_kd_idx = None
         else:
             det_out = torch.zeros_like(det_rgb)
             det_thermal = torch.zeros_like(det_rgb)
@@ -294,6 +326,10 @@ class MultiTaskModel(nn.Module):
             fused_logits = torch.zeros_like(rgb_logits)
 
             th_idx = has_th.nonzero(as_tuple=True)[0]
+            feat_det_rgb = None
+            feat_det_th = None
+            feat_det_fused = None
+            feat_kd_idx = th_idx
             if th_idx.numel() > 0:
                 th_out, th_det = (
                     self.single_cls_model.thermal_backbone.forward_intermediates(
@@ -301,10 +337,11 @@ class MultiTaskModel(nn.Module):
                     )
                 )
                 th_det = self.thermal_module(th_det)
-                det_th_sub = self._apply_det_head(th_det)
-                det_fus_sub = self._apply_det_head(
-                    self.fusion_module(torch.cat([rgb_det[th_idx], th_det], dim=1))
+                det_th_sub = self._apply_det_head(th_det, "thermal")
+                det_fused_sub = self.fusion_module(
+                    torch.cat([rgb_det[th_idx], th_det], dim=1)
                 )
+                det_fus_sub = self._apply_det_head(det_fused_sub, "fused")
 
                 th_out = self.single_cls_model.thermal_backbone.global_pool(th_out)
                 th_feat_sub = self.single_cls_model.thermal_norm(th_out)
@@ -317,7 +354,11 @@ class MultiTaskModel(nn.Module):
                 thermal_logits[th_idx] = th_log_sub.to(thermal_logits.dtype)
                 fused_logits[th_idx] = fus_log_sub.to(fused_logits.dtype)
 
-        return {
+                feat_det_rgb = rgb_det[th_idx]
+                feat_det_th = th_det
+                feat_det_fused = det_fused_sub
+
+        out = {
             "fused": fused_logits,
             "rgb": rgb_logits,
             "thermal": thermal_logits,
@@ -325,3 +366,9 @@ class MultiTaskModel(nn.Module):
             "det_rgb": det_rgb,
             "det_thermal": det_thermal,
         }
+        if self.training:
+            out["feat_det_rgb"] = feat_det_rgb
+            out["feat_det_th"] = feat_det_th
+            out["feat_det_fused"] = feat_det_fused
+            out["feat_kd_idx"] = feat_kd_idx
+        return out

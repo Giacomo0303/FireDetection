@@ -3,7 +3,10 @@ import csv
 import os
 import re
 import xml.etree.ElementTree as ET
+from concurrent.futures import ProcessPoolExecutor
 from random import seed, shuffle
+
+from PIL import Image
 
 import config as cfg
 from src.prepare_datasets_cart import (
@@ -198,18 +201,46 @@ def _write_yolo_fire_txt(txt_path, boxes_yolo):
     return txt_path
 
 
+def _resize_one_rgb(task):
+    src_path, dst_path, size, force = task
+    if (not force) and os.path.isfile(dst_path):
+        return False
+    os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+    with Image.open(src_path) as im:
+        im.convert("RGB").resize(size, Image.Resampling.LANCZOS).save(
+            dst_path, quality=95
+        )
+    return True
+
+
+def _ensure_rgb_resize_cache_batch(tasks, size=(640, 640), force=False, max_workers=8):
+    pending = [
+        (src, dst, size, force)
+        for src, dst in tasks
+        if force or not os.path.isfile(dst)
+    ]
+    if not pending:
+        return 0
+    if len(pending) < 32 or max_workers <= 1:
+        return sum(1 for t in pending if _resize_one_rgb(t))
+    with ProcessPoolExecutor(max_workers=max_workers) as ex:
+        return sum(1 for done in ex.map(_resize_one_rgb, pending, chunksize=32) if done)
+
+
 def process_fireman_multiclass_det(force_cache=False):
-    """Prepara FireMan Multiclass: coppie RGB+T (con ignore mask termica) + solo-RGB + test RGB."""
+    """Prepara FireMan Multiclass: coppie RGB+T (con ignore mask termica) + solo-RGB (640x640) + test RGB."""
     mc_base = os.path.join(data_path, "FireMan-UAV-RGBT", "Multiclass")
     rgb_root = os.path.join(mc_base, "Unimodal", "rgb")
+    rgb_640_root = os.path.join(mc_base, "Unimodal", f"rgb_{cfg.RESOLUTION}")
     th_root = os.path.join(mc_base, "Unimodal", "thermal")
     th_wh_root = os.path.join(mc_base, "Unimodal", "thermal_whitehot")
     lbl_root = os.path.join(mc_base, "labels_det")
 
     splits = {"train": [], "test_fireman": []}
     cache_tasks = []
+    rgb_cache_tasks = []
 
-    # 1. Train: coppie allineate RGB+T (ignore mask su macro-box termiche) + video 4K/1080p solo-RGB
+    # 1. Train: coppie allineate RGB+T (risoluzione nativa condivisa) + video 4K/1080p solo-RGB (cache 640x640)
     train_rgb_dir = os.path.join(rgb_root, "train")
     train_pairs = FIREMAN_MC_PAIRS["train"]
     for vname in sorted(os.listdir(train_rgb_dir), key=_natural_sort_key):
@@ -267,15 +298,17 @@ def process_fireman_multiclass_det(force_cache=False):
             step = 10 if any(fr["fire_boxes"] for fr in valid) else 15
             for fr in valid[::step]:
                 stem = fr["stem"]
-                rgb_path = os.path.join(img_dir, fr["name_jpg"])
+                src_rgb = os.path.join(img_dir, fr["name_jpg"])
+                dst_rgb = os.path.join(rgb_640_root, "train", vname, fr["name_jpg"])
+                rgb_cache_tasks.append((src_rgb, dst_rgb))
                 bbox_path = _write_yolo_fire_txt(
                     os.path.join(lbl_root, "rgb", "train", vname, f"{stem}.txt"),
                     fr["fire_boxes"],
                 )
                 label = 1.0 if fr["fire_boxes"] else 0.0
-                splits["train"].append((rgb_path, "", label, 0, bbox_path, 1, ""))
+                splits["train"].append((dst_rgb, "", label, 0, bbox_path, 1, ""))
 
-    # 2. Test ufficiale FireMan RGB (solo detection RGB su det_rgb)
+    # 2. Test ufficiale FireMan RGB (solo detection RGB su det_rgb, cache 640x640)
     test_rgb_dir = os.path.join(rgb_root, "test")
     for vname in sorted(os.listdir(test_rgb_dir), key=_natural_sort_key):
         vdir = os.path.join(test_rgb_dir, vname)
@@ -290,15 +323,22 @@ def process_fireman_multiclass_det(force_cache=False):
         ]
         for fr in rgb_frames[::5]:
             stem = fr["stem"]
-            rgb_path = os.path.join(img_dir, fr["name_jpg"])
+            src_rgb = os.path.join(img_dir, fr["name_jpg"])
+            dst_rgb = os.path.join(rgb_640_root, "test", vname, fr["name_jpg"])
+            rgb_cache_tasks.append((src_rgb, dst_rgb))
             bbox_path = _write_yolo_fire_txt(
                 os.path.join(lbl_root, "rgb", "test", vname, f"{stem}.txt"),
                 fr["fire_boxes"],
             )
             label = 1.0 if fr["fire_boxes"] else 0.0
-            splits["test_fireman"].append((rgb_path, "", label, 0, bbox_path, 1, ""))
+            splits["test_fireman"].append((dst_rgb, "", label, 0, bbox_path, 1, ""))
 
     ensure_thermal_cache_batch(cache_tasks, force=force_cache)
+    _ensure_rgb_resize_cache_batch(
+        rgb_cache_tasks,
+        size=(cfg.RESOLUTION, cfg.RESOLUTION),
+        force=force_cache,
+    )
     return splits
 
 

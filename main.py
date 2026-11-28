@@ -71,6 +71,10 @@ def _log_det_metrics(det_dict, title="DET - RGBT-3M"):
         f"mIoU(TP): {det_dict['mean_iou']:.4f}"
     )
     logging.info(
+        f"  Center-Hit@0.30: {det_dict['center_hit_30'] * 100:.2f}% | "
+        f"Neg FP(@0.30/@0.50): {det_dict['neg_fp_30']} / {det_dict['neg_fp_50']} ({det_dict['num_neg_images']} neg imgs)"
+    )
+    logging.info(
         "  Soglia         |  Prec   |   Rec   |   F1    |   TP |   FP |   FN"
     )
     for label, op in [
@@ -214,23 +218,33 @@ def run_multitask(device):
 
     fusion_mode = getattr(cfg, "FUSION_MODE", "max_norm")
     det_lr_mult = getattr(cfg, "DET_LR_MULT", 1.0)
+    cls_lr_mult = getattr(cfg, "CLS_LR_MULT", 1.0)
     w_df = getattr(cfg, "DET_BRANCH_W_FUSED", 1.0)
     w_dr = getattr(cfg, "DET_BRANCH_W_RGB", 0.5)
-    w_dt = getattr(cfg, "DET_BRANCH_W_TH", 0.3)
+    w_dt = getattr(cfg, "DET_BRANCH_W_TH", 0.5)
+    kd_w = getattr(cfg, "DET_KD_WEIGHT", 0.0)
+    kd_s = getattr(cfg, "DET_KD_WARMUP_START", 5)
+    kd_e = getattr(cfg, "DET_KD_WARMUP_END", 15)
+    okd_w = getattr(cfg, "DET_OBJ_KD_WEIGHT", 0.0)
+    okd_t = getattr(cfg, "DET_OBJ_KD_THRESH", 0.05)
+    okd_s = getattr(cfg, "DET_OBJ_KD_WARMUP_START", 10)
+    okd_e = getattr(cfg, "DET_OBJ_KD_WARMUP_END", 20)
     logging.info("=== RUN MULTI-TASK ===")
     logging.info(
         f"Model: {cfg.MODEL_NAME} ({fusion_mode}) | Res: {cfg.RESOLUTION}x{cfg.RESOLUTION} | "
         f"BS: {cfg.BATCH_SIZE} | Epochs: {cfg.NUM_EPOCHS} (patience {cfg.PATIENCE})"
     )
     logging.info(
-        f"LR: base={cfg.LEARNING_RATE:.2e}, det={cfg.LEARNING_RATE * det_lr_mult:.2e} "
-        f"(x{det_lr_mult:.1f}) | WD: {cfg.WEIGHT_DECAY:.1e}"
+        f"LR: cls={cfg.LEARNING_RATE * cls_lr_mult:.2e} (x{cls_lr_mult:.2f}), "
+        f"base={cfg.LEARNING_RATE:.2e}, "
+        f"det={cfg.LEARNING_RATE * det_lr_mult:.2e} (x{det_lr_mult:.1f}) | WD: {cfg.WEIGHT_DECAY:.1e}"
     )
     logging.info(
         f"Loss weights: cls(f={cfg.LOSS_WEIGHT_FUSED}, r={cfg.LOSS_WEIGHT_RGB}, th={cfg.LOSS_WEIGHT_TH}), "
         f"det={getattr(cfg, 'LOSS_WEIGHT_DET', 1.0)} "
         f"(obj={getattr(cfg, 'DET_W_OBJ', 1.0)}, ciou={getattr(cfg, 'DET_W_CIOU', 1.0)}, l1={getattr(cfg, 'DET_W_L1', 1.0)}; "
-        f"branches f={w_df}, r={w_dr}, th={w_dt})"
+        f"branches f={w_df}, r={w_dr}, th={w_dt}; kd={kd_w} warmup ep {kd_s}->{kd_e}; "
+        f"okd={okd_w} thr={okd_t} warmup ep {okd_s}->{okd_e})"
     )
     fm_len = len(test_box_fireman_set) if test_box_fireman_set is not None else 0
     logging.info(
@@ -253,19 +267,28 @@ def run_multitask(device):
     )
     val_cls_loss_fn = nn.BCEWithLogitsLoss()
 
-    det_params = [
-        p
-        for n, p in model.named_parameters()
-        if not n.startswith("single_cls_model.")
-    ]
-    base_params = [
-        p
-        for n, p in model.named_parameters()
-        if n.startswith("single_cls_model.")
-    ]
+    cls_only_params = []
+    base_params = []
+    det_params = []
+    for n, p in model.named_parameters():
+        if not n.startswith("single_cls_model."):
+            det_params.append(p)
+        elif (
+            n.startswith("single_cls_model.rgb_backbone.layer4.")
+            or n.startswith("single_cls_model.thermal_backbone.layer4.")
+            or (
+                not n.startswith("single_cls_model.rgb_backbone.")
+                and not n.startswith("single_cls_model.thermal_backbone.")
+            )
+        ):
+            cls_only_params.append(p)
+        else:
+            base_params.append(p)
 
+    min_lr = getattr(cfg, "MIN_LR", 0.0)
     optimizer = torch.optim.AdamW(
         [
+            {"params": cls_only_params, "lr": cfg.LEARNING_RATE * cls_lr_mult},
             {"params": base_params, "lr": cfg.LEARNING_RATE},
             {"params": det_params, "lr": cfg.LEARNING_RATE * det_lr_mult},
         ],
@@ -276,7 +299,7 @@ def run_multitask(device):
         mode="min",
         factor=cfg.SCHEDULER_FACTOR,
         patience=cfg.SCHEDULER_PATIENCE,
-        min_lr=getattr(cfg, "MIN_LR", 0.0),
+        min_lr=[min_lr * cls_lr_mult, min_lr, min_lr * det_lr_mult],
     )
 
     model, history = train_multitask(

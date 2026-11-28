@@ -56,13 +56,18 @@ def compute_detection_loss(
     focal_gamma=2.0,
     focal_beta=4.0,
     ignore_boxes_list=None,
+    return_obj_target=False,
 ):
     """Loss CenterNet-style (Gaussian focal objectness + multi-cell (l,t,r,b) CIoU + log-L1)."""
     del focal_alpha  # Non usato nella CenterNet modified focal loss (tenuto per compatibilita').
     det_indices = has_bbox.nonzero(as_tuple=True)[0]
     if len(det_indices) == 0:
         zero = det_pred.sum() * 0.0
-        return zero, {"obj": 0.0, "ciou": 0.0, "l1": 0.0, "n_pos": 0}
+        parts = {"obj": 0.0, "ciou": 0.0, "l1": 0.0, "n_pos": 0}
+        if return_obj_target:
+            parts["obj_target"] = None
+            parts["ignore_mask"] = None
+        return zero, parts
 
     pred = det_pred[det_indices].float()
     b_det, _, grid_h, grid_w = pred.shape
@@ -104,9 +109,9 @@ def compute_detection_loss(
             sigma_y = max(0.55, gh / 4.0)
             _splat_gaussian_2d(obj_target[b_local], r, c, sigma_y, sigma_x)
 
-            # Assegna regressione alle celle interne al nucleo 3x3 con peso Gaussiano >= 0.5
-            r_min, r_max = max(0, r - 1), min(grid_h - 1, r + 1)
-            c_min, c_max = max(0, c - 1), min(grid_w - 1, c + 1)
+            # Assegna regressione alle celle interne al nucleo 5x5 con peso Gaussiano >= 0.5
+            r_min, r_max = max(0, r - 2), min(grid_h - 1, r + 2)
+            c_min, c_max = max(0, c - 2), min(grid_w - 1, c + 2)
             for rr in range(r_min, r_max + 1):
                 for cc in range(c_min, c_max + 1):
                     if (rr, cc) in assigned:
@@ -183,7 +188,7 @@ def compute_detection_loss(
         )
 
         raw_reg = pred[pos_b_t, :, pos_r_t, pos_c_t][:, 1:5]
-        pred_ltrb = torch.exp(raw_reg.clamp(-4.0, 4.0))
+        pred_ltrb = torch.exp(raw_reg.clamp(-4.0, 5.0))
 
         cx_grid = pos_c_t.float() + 0.5
         cy_grid = pos_r_t.float() + 0.5
@@ -212,12 +217,16 @@ def compute_detection_loss(
         loss_l1 = pred.sum() * 0.0
 
     total_loss = w_obj * loss_obj + w_ciou * loss_ciou + w_l1 * loss_l1
-    return total_loss, {
+    parts = {
         "obj": loss_obj.item(),
         "ciou": loss_ciou.item(),
         "l1": loss_l1.item(),
         "n_pos": n_objs,
     }
+    if return_obj_target:
+        parts["obj_target"] = obj_target
+        parts["ignore_mask"] = ignore_mask
+    return total_loss, parts
 
 
 def decode_predictions(det_pred, score_thresh=0.05, nms_iou=0.50, max_dets=100):
@@ -243,7 +252,7 @@ def decode_predictions(det_pred, score_thresh=0.05, nms_iou=0.50, max_dets=100):
             )
             continue
 
-        ltrb = torch.exp(pred[b, 1:5, ys, xs].transpose(0, 1).clamp(-4.0, 4.0))
+        ltrb = torch.exp(pred[b, 1:5, ys, xs].transpose(0, 1).clamp(-4.0, 5.0))
         cx_grid = xs.float() + 0.5
         cy_grid = ys.float() + 0.5
         boxes_b = torch.stack(
@@ -433,11 +442,44 @@ class DetectionEvaluator:
             else (float(sum(ious_best) / len(ious_best)) if ious_best else 0.0)
         )
 
+        # Metriche diagnostiche su negativi puri e centratura (box-style agnostic)
+        num_neg_images = sum(1 for gt in self.gt_per_image if len(gt) == 0)
+        neg_fp_30 = 0
+        neg_fp_50 = 0
+        centers_by_img = {}
+        for score, img_idx, box in self.preds:
+            if score < 0.30:
+                continue
+            if len(self.gt_per_image[img_idx]) == 0:
+                neg_fp_30 += 1
+                if score >= 0.50:
+                    neg_fp_50 += 1
+            else:
+                cx = 0.5 * (box[0].item() + box[2].item())
+                cy = 0.5 * (box[1].item() + box[3].item())
+                centers_by_img.setdefault(img_idx, []).append((cx, cy))
+
+        center_hits = 0
+        for img_idx, gt in enumerate(self.gt_per_image):
+            if len(gt) == 0:
+                continue
+            cs = centers_by_img.get(img_idx, [])
+            if not cs:
+                continue
+            for gx1, gy1, gx2, gy2 in gt.tolist():
+                if any(gx1 <= cx <= gx2 and gy1 <= cy <= gy2 for cx, cy in cs):
+                    center_hits += 1
+        center_hit_30 = (center_hits / total_gt) if total_gt > 0 else 0.0
+
         return {
             "ap50": res50["ap"],
             "ap25": res25["ap"],
             "total_gt": total_gt,
             "num_images": len(self.gt_per_image),
+            "num_neg_images": num_neg_images,
+            "neg_fp_30": neg_fp_30,
+            "neg_fp_50": neg_fp_50,
+            "center_hit_30": center_hit_30,
             "op_30": op_30,
             "op_50": op_50,
             "best_f1": best_f1_op,
